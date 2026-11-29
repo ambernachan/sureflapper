@@ -37,6 +37,7 @@
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "lwip/sockets.h"
+#include "led_strip.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -208,9 +209,73 @@ static bool form_get(const char *body, const char *key, char *out, size_t max_le
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Status LED: the ESP32-C6-DevKitC-1 RGB LED (WS2812) on GPIO8.
+//   boot:         3 white flashes (firmware flashed and running)
+//   setup portal: blue, 1 s on / 1 s off
+//   no Wi-Fi:     orange, fast blink
+//   Wi-Fi up:     short green blink every 3 s
+//   flap frame:   short cyan flash for each received 802.15.4 frame
+// ---------------------------------------------------------------------------
+#define STATUS_LED_GPIO 8
+static led_strip_handle_t status_led;
+static volatile bool led_portal, led_wifi, led_rx;
+
+static void led_set(uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!status_led) return;
+    if (r | g | b) {
+        led_strip_set_pixel(status_led, 0, r, g, b);
+        led_strip_refresh(status_led);
+    } else {
+        led_strip_clear(status_led);
+    }
+}
+
+static void led_task(void *a)
+{
+    for (int i = 0; i < 3; i++) {
+        led_set(30, 30, 30); vTaskDelay(pdMS_TO_TICKS(150));
+        led_set(0, 0, 0);    vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    int t = 0;  // 50 ms ticks
+    for (;;) {
+        if (led_rx) {
+            led_rx = false;
+            led_set(0, 30, 30); vTaskDelay(pdMS_TO_TICKS(60));
+            led_set(0, 0, 0);   vTaskDelay(pdMS_TO_TICKS(60));
+        }
+        if (led_portal)    led_set(0, 0, (t % 40) < 20 ? 30 : 0);
+        else if (!led_wifi) led_set((t % 6) < 3 ? 40 : 0, (t % 6) < 3 ? 15 : 0, 0);
+        else               led_set(0, (t % 60) < 2 ? 25 : 0, 0);
+        t++;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void status_led_start(void)
+{
+    led_strip_config_t sc = {
+        .strip_gpio_num = STATUS_LED_GPIO,
+        .max_leds = 1,
+    };
+    led_strip_rmt_config_t rc = {
+        .resolution_hz = 10 * 1000 * 1000,
+        .flags.with_dma = false,
+    };
+    if (led_strip_new_rmt_device(&sc, &rc, &status_led) != ESP_OK) {
+        ESP_LOGW(TAG, "status LED init failed; continuing without it");
+        status_led = NULL;
+        return;
+    }
+    led_strip_clear(status_led);
+    xTaskCreate(led_task, "led", 2560, NULL, 2, NULL);
+}
+
 static void run_setup_portal(int timeout_sec)
 {
-    ESP_LOGW(TAG, "Starting SoftAP 'SureFlap-Hub-Setup' on http://192.168.4.1/ (timeout=%ds)", timeout_sec);
+    led_portal = true;
+    ESP_LOGW(TAG,"Starting SoftAP 'SureFlap-Hub-Setup' on http://192.168.4.1/ (timeout=%ds)", timeout_sec);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_ap();
@@ -548,6 +613,7 @@ static void wifi_ev(void *a, esp_event_base_t b, int32_t id, void *d)
     } else if (b == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *e = d;
         wifi_up = false;
+        led_wifi = false;
         if (r154_started && !use5g) radio_cmd = 1;
         disc_last = e->reason;
         if (disc_cnt < 255) disc_cnt++;
@@ -560,6 +626,7 @@ static void wifi_ev(void *a, esp_event_base_t b, int32_t id, void *d)
         esp_wifi_connect();
     } else if (b == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         wifi_up = true;
+        led_wifi = true;
         ip_event_got_ip_t *e = d;
         ESP_LOGW(TAG, "got ip " IPSTR, IP2STR(&e->ip_info.ip));
     }
@@ -859,6 +926,7 @@ static void send_task(void *a)
         crumb[0] = 1;
         if (xQueueReceive(q, &f, portMAX_DELAY) != pdTRUE) continue;
         crumb[0] = 2;
+        led_rx = true;
         if (f.ch == cur_ch) hub_handle(&f);
         crumb[0] = 3;
         if (!wifi_up) continue;
@@ -1233,6 +1301,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
+    status_led_start();
     cfg_load();
     memcpy(hub_mac, g_cfg.hub_mac, 8);
     if (!cfg_is_ready()) {
