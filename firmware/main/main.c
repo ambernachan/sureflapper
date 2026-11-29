@@ -344,7 +344,7 @@ static volatile uint8_t cur_ch = 15;
 static volatile bool wifi_up = false;
 static int fails;
 static RTC_NOINIT_ATTR volatile uint8_t fail5, fail5_magic;
-static bool use5g = true;
+static bool use5g = false;
 static RTC_NOINIT_ATTR volatile uint8_t crumb[4];
 static uint8_t prev_crumb[4];
 static RTC_NOINIT_ATTR volatile uint8_t disc_last, disc_cnt;
@@ -1217,7 +1217,7 @@ void app_main(void)
         fail5 = 0;
         fail5_magic = 0xA5;
     }
-    use5g = fail5 < 2;
+    use5g = false;  // ESP32-C6 has no 5 GHz radio
     memcpy(prev_disc, (const void *)&disc_last, 1);
     prev_disc[1] = disc_cnt;
     disc_last = 0;
