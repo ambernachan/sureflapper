@@ -34,6 +34,48 @@ def parse_hhmm(s: str):
     return h, m
 
 
+def _ago(ts: float) -> str:
+    s = int(time.time() - ts)
+    if s < 120:
+        return f"{s} s ago"
+    if s < 7200:
+        return f"{s // 60} min ago"
+    return f"{s // 3600} h ago"
+
+
+def print_status(state: dict) -> None:
+    """Human-readable summary of the bridge's state.json."""
+    seen = state.get("flap_last_seen")
+    if seen:
+        ok = time.time() - seen < 90
+        print(f"Flap:        {'connected' if ok else 'NOT HEARD'} (last check-in {_ago(seen)})")
+    else:
+        print("Flap:        no check-ins recorded yet")
+    print(f"Hub IP:      {state.get('esp32_ip') or 'unknown'}  (firmware {state.get('esp_fw_ver', '?')})")
+    print(f"Lock mode:   {state.get('lock_mode') or 'unknown (not decoded yet)'}")
+    bat = state.get("battery")
+    if bat:
+        print(f"Battery:     {bat.get('volts')} V at {bat.get('time')}")
+    else:
+        print("Battery:     unknown (not decoded yet)")
+    loc, since = state.get("location", {}), state.get("since", {})
+    if loc:
+        print("Pets:")
+        for pet in sorted(loc):
+            print(f"  {pet:<12} {loc[pet]:<8} since {since.get(pet, '?')}")
+    else:
+        print("Pets:        no movements recorded yet")
+    ev = state.get("last_event")
+    if ev:
+        print(f"Last event:  {ev.get('pet')} {ev.get('direction')} at {ev.get('time')}")
+    sessions = state.get("flapframes", {})
+    if sessions:
+        hdr = state.get("flapframes_active") or max(sessions, key=lambda h: len(sessions[h].get("k", {})))
+        k = sessions[hdr].get("k", {})
+        learned = [name for name, pos in (("type/counter", "7"), ("chip", "25"), ("direction", "23")) if pos in k]
+        print(f"Decoder:     session {hdr}, {len(k)} key bytes ({', '.join(learned) or 'none'})")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Control SureFlap Pet Door via ESP32-C5 hub")
     ap.add_argument("-c", "--config", default=os.environ.get("SUREFLAP_CONFIG", "config.json"))
@@ -64,16 +106,42 @@ def main():
 
     sub.add_parser("factoryreset", help="Erase ESP32 NVS config and reboot into SureFlap-Hub-Setup AP")
 
+    sub.add_parser("status", help="Show flap, pets and decoder status from the bridge's state file")
+
+    p_wifi = sub.add_parser("wifi", help="Switch the hub to another 2.4 GHz Wi-Fi network (it reboots)")
+    p_wifi.add_argument("ssid")
+    p_wifi.add_argument("password")
+
     args = ap.parse_args()
     cfg = {}
     if os.path.isfile(args.config):
         with open(args.config) as f:
             cfg = json.load(f)
-    ip = args.ip or os.environ.get("ESP32_IP") or cfg.get("esp32_ip")
+    state = {}
+    state_path = os.environ.get("STATE_FILE") or cfg.get("state_file", "./state.json")
+    if os.path.isfile(state_path):
+        with open(state_path) as f:
+            state = json.load(f)
+    if args.cmd == "status":
+        if not state:
+            sys.exit(f"No state file at {state_path}; is the bridge running with this config?")
+        print_status(state)
+        return
+    ip = args.ip or os.environ.get("ESP32_IP") or cfg.get("esp32_ip") or state.get("esp32_ip")
     port = args.port or int(cfg.get("esp32_ctrl_port", 17755))
     if not ip:
         sys.exit("Error: provide --ip, set ESP32_IP env var, or set esp32_ip in config.json")
 
+    if args.cmd == "wifi":
+        # Quote both so spaces survive the hub's tokenizer. The hub reboots on the
+        # first copy that arrives; later copies are lost harmlessly.
+        cmd = 'wifi "{}" "{}"'.format(args.ssid.replace('"', ''), args.password.replace('"', ''))
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for _ in range(10):
+            s.sendto(cmd.encode(), (ip, port))
+            time.sleep(1.0)
+        print(f"-> {ip}:{port}  wifi \"{args.ssid}\" (password hidden), sent 10x; the hub reboots onto it")
+        return
     if args.cmd == "lock":
         send_udp(ip, port, f"setlock {args.mode}")
     elif args.cmd == "getkey":

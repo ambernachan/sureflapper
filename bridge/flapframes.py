@@ -253,6 +253,7 @@ class FlapDecoder:
         self.recent.append(b)
         if len(self.recent) > 32:
             self.recent.pop(0)
+        self.state["flapframes_active"] = b[2:4].hex()
         self.learn(b)
         return self.decode(b)
 

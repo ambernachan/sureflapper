@@ -93,6 +93,11 @@ class SureFlapBridge:
         # Decoder for flaps that send multi-message frames (pethublocal layout).
         # Optional "pets_by_chip": {"528000000000001": "Cat"} names decoded chips.
         self.flapdec = FlapDecoder(self.state, cfg.get("pets_by_chip", {}), log=self.log)
+        self.flap_online = False
+        self.flap_last_seen = 0.0
+        # "all": print every line (default). "events": print only readable lines
+        # (events, status, warnings); the log file still gets everything.
+        self.console = cfg.get("console", "all")
         if not self.esp_ip and self.state.get("esp32_ip"):
             self.esp_ip = self.state["esp32_ip"]
         self.sessions: Dict[str, Dict[int, int]] = {
@@ -167,9 +172,13 @@ class SureFlapBridge:
                 json.dump(self.state, f, indent=2)
             os.replace(tmp, self.state_path)
 
+    READABLE_PREFIXES = ("EVENT", "STATUS", "WARNING", "LOCK MODE", "BATTERY", "CURFEW",
+                         "Verified", "Bridge listening", "Auto-discovered", "Holding setkey")
+
     def log(self, msg: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {msg}"
-        print(line, flush=True)
+        if getattr(self, "console", "all") != "events" or msg.startswith(self.READABLE_PREFIXES):
+            print(line, flush=True)
         if self.log_fp:
             self.log_fp.write(line + "\n")
 
@@ -570,14 +579,47 @@ class SureFlapBridge:
             base = f"{pet} {direction}"
         return f"{base} · {t[:5]}" if t else base
 
-    def _emit_pet(self, t: str, direction: str, slot: Optional[int], flap_time: str) -> None:
-        pet = self.pets.get(slot, f"slot_{slot}" if slot is not None else "unknown")
+    # Directions from flapframes (pethublocal CatFlapDirection) -> bridge event words
+    FLAP_DIRECTIONS = {"In": "in", "Out": "out", "LookedIn": "looked in", "LookedOut": "looked out"}
+
+    def _handle_flap_msg(self, fm: dict) -> None:
+        """Turn a decoded flapframes message into a pet event or status update."""
+        if fm.get("name") == "movement":
+            direction = self.FLAP_DIRECTIONS.get(fm.get("direction", ""))
+            pet = fm.get("pet")
+            if direction is None or pet in (None, "none"):
+                return  # no chip read, or direction not learned yet / a status code
+            if pet == "unknown chip":
+                pet = f"chip {fm.get('chip')}"
+            self._emit_pet(time.strftime("%H:%M:%S"), direction, None, "", pet_name=pet)
+
+    def note_flap_checkin(self) -> None:
+        """Called on every flap check-in; logs when the flap (re)appears."""
+        now = time.time()
+        if not self.flap_online:
+            self.flap_online = True
+            self.log("STATUS: flap connected (check-ins every ~5 s)")
+        self.flap_last_seen = now
+        if now - self.state.get("flap_last_seen", 0) > 60:
+            self.state["flap_last_seen"] = now
+            self._save_state()
+
+    def check_flap_timeout(self) -> None:
+        if self.flap_online and time.time() - self.flap_last_seen > 60:
+            self.flap_online = False
+            self.state["flap_last_seen"] = self.flap_last_seen
+            self._save_state()
+            self.log("STATUS: flap not heard for 60 s (hub off, out of range, or flap batteries)")
+
+    def _emit_pet(self, t: str, direction: str, slot: Optional[int], flap_time: str,
+                  pet_name: Optional[str] = None) -> None:
+        pet = pet_name or self.pets.get(slot, f"slot_{slot}" if slot is not None else "unknown")
         inferred = False
         if direction == "out" and self._in_curfew_now(t[:5]) and self.state.get("lock_mode") in ("Curfew", "Keep In", "Locked"):
             direction = "tried to go out"
         loc = self.state.setdefault("location", {})
         since = self.state.setdefault("since", {})
-        if slot is None:
+        if slot is None and pet_name is None:
             want = "outside" if direction == "in" else "inside"
             cands = [p for p, where in loc.items() if where == want]
             if len(cands) == 1:
@@ -591,7 +633,8 @@ class SureFlapBridge:
         self.state["last_event"] = ev
         self._save_state()
         ev_str = self._fmt_event(pet, direction, t)
-        self.log(f"EVENT: {ev_str} (flap {flap_time}{', inferred' if inferred else ''})")
+        extra = ", ".join(x for x in (f"flap {flap_time}" if flap_time else "", "inferred" if inferred else "") if x)
+        self.log(f"EVENT: {ev_str}{f' ({extra})' if extra else ''}")
         ev_attrs = {**ev, "friendly_name": "Cat flap last event", "icon": "mdi:door"}
         self._mqtt_pub("event", ev, retain=False)
         self._mqtt_pub("last_event/state", ev_str, retain=True)
@@ -701,6 +744,8 @@ class SureFlapBridge:
 
     def handle_stat_line(self, line: str) -> None:
         self.log(line)
+        if " online 08" in line:
+            self.note_flap_checkin()
         if "cmd-err " in line:
             err = line.split("cmd-err ", 1)[1].strip() or "esp32 error"
             self._fail_lock_cmd(err)
@@ -734,6 +779,7 @@ class SureFlapBridge:
         flap_msgs = self.flapdec.handle(b)
         for fm in flap_msgs:
             self.log("FLAP " + describe_flap_msg(fm))
+            self._handle_flap_msg(fm)
         if flap_msgs:
             self._save_state()
         t = time.strftime("%H:%M:%S")
@@ -1056,6 +1102,7 @@ code{{background:#0d1117;padding:2px 6px;border-radius:6px;font-size:12px;word-b
                     self.pcap_fp.flush()
 
             now = time.time()
+            self.check_flap_timeout()
             if now - last_poll >= self.ha_poll_sec:
                 last_poll = now
                 self.check_cmd_timeout()
