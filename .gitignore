@@ -17,3 +17,6 @@ bridge/*.log
 bridge/__pycache__/
 *.pyc
 .DS_Store
+
+# Local environment files
+.env
