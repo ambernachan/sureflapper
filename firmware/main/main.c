@@ -38,6 +38,13 @@
 #include "esp_app_desc.h"
 #include "lwip/sockets.h"
 #include "led_strip.h"
+#include "esp_rom_sys.h"
+
+// ESP32-C6 802.15.4 timing and power (found by sniffing a Cat Flap Connect):
+// the flap only listens again a few ms after it transmits. The C6 answers in
+// ~0.1 ms, so every reply (beacon, association response, ...) is delayed.
+#define HUB_REPLY_DELAY_HALF_MS 8      // 4 ms; runtime knob kb[11]
+#define HUB_154_TXPOWER_DBM     20     // C6 default; pairing also works at 0 dBm
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -432,7 +439,9 @@ static void hub_log_str(const char *ev, const char *t);
 //   8: reserved
 //   9: command TX delay after 0x09 in ms (0 => default 15 ms)
 //  10: disable MAC ACK request on outbound command TX
-static volatile int kb[12] = { 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0 };
+//  11: delay before every 802.15.4 reply, in 0.5 ms units (ESP32-C6: 8 = 4 ms)
+// ESP32-C6: kb[6] defaults to 0 (always-on RX); pairing was tested that way.
+static volatile int kb[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, HUB_REPLY_DELAY_HALF_MS };
 static volatile bool dev_online;
 static volatile int radio_cmd; // 1 = sleep, 2 = wake
 static volatile int64_t last_beacon_us;
@@ -599,6 +608,7 @@ static void start_154(void)
     ESP_ERROR_CHECK(esp_ieee802154_set_coordinator(true));
     ESP_ERROR_CHECK(esp_ieee802154_set_short_address(0xfffe));
     ESP_ERROR_CHECK(esp_ieee802154_set_rx_when_idle(true));
+    esp_ieee802154_set_txpower(HUB_154_TXPOWER_DBM);
     xTaskCreate(hop_task, "hop", 4096, NULL, 5, NULL);
     if (!use5g) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
@@ -629,6 +639,9 @@ static void wifi_ev(void *a, esp_event_base_t b, int32_t id, void *d)
         led_wifi = true;
         ip_event_got_ip_t *e = d;
         ESP_LOGW(TAG, "got ip " IPSTR, IP2STR(&e->ip_info.ip));
+        // A Wi-Fi drop puts 802.15.4 to sleep (radio_cmd = 1); wake it again,
+        // otherwise it stays asleep when the timed RX window mode is off.
+        if (r154_started && radio_paused) radio_cmd = 2;
     }
 }
 
@@ -771,6 +784,7 @@ static int parse_hex_bytes(const char *s, uint8_t *out, int max_n)
 static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl, int n)
 {
     if (kb[5]) return;
+    if (kb[11] > 0) esp_rom_delay_us((uint32_t)(kb[11] > 100 ? 100 : kb[11]) * 500);
     static uint8_t txb[4][128];
     static unsigned txi;
     uint8_t *f = txb[txi++ & 3];
@@ -820,10 +834,12 @@ static void hub_handle(const rxf_t *r)
         else if (n > 1 && p[1] == 0x2f) b[5] = 0x02;
         hub_tx(0, false, NULL, b, 7);
         hub_log("beaconreq ", p, n);
+        ESP_LOGI(TAG, "beacon request %02x rssi=%d, beacon sent", n > 1 ? p[1] : 0, r->rssi);
     } else if (p[0] == 0x01 && !dev_online && (fcf & 7) == 3) { // Association Request
         uint8_t a[4] = { 0x02, 0xfe, 0xff, 0x00 };
         hub_tx(3, true, src, a, 4);
         hub_log("assoc ", p, n);
+        ESP_LOGW(TAG, "association request rssi=%d, response sent", r->rssi);
     } else if (p[0] == 0x13 && n > 1) { // Session Start -> Online
         dev_online = true;
         dev_ctr = p[1];
@@ -833,6 +849,7 @@ static void hub_handle(const rxf_t *r)
         out[3] = 0;
         hub_tx(1, true, src, out, 4);
         hub_log("start ", p, n);
+        ESP_LOGW(TAG, "session start ctr=%02x rssi=%d: flap paired", p[1], r->rssi);
     } else if (p[0] == 0x08 && n > 2) { // 5.56 s Periodic Online Beacon
         last_beacon_us = esp_timer_get_time();
         dev_online = true;
@@ -1112,9 +1129,9 @@ static void ctrl_task(void *a)
                 int i = 0, x = 0;
                 if (sscanf(b + 3, "%d %d", &i, &x) == 2 && i >= 0 && i < 12) {
                     kb[i] = x;
-                    char t[64];
-                    snprintf(t, sizeof t, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-                             kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7], kb[8], kb[9], kb[10]);
+                    char t[72];
+                    snprintf(t, sizeof t, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                             kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7], kb[8], kb[9], kb[10], kb[11]);
                     hub_log_str("knobs ", t);
                 }
             } else if (!strncmp(b, "setlock ", 8)) {
