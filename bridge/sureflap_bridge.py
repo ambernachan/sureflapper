@@ -26,6 +26,7 @@ import html
 import http.server
 import json
 import os
+import queue
 import re
 import select
 import socket
@@ -126,6 +127,14 @@ class SureFlapBridge:
         self.pending_cmd_deadline: float = 0.0
         self.cmd_timeout_sec: float = float(cfg.get("cmd_timeout_sec", 30.0))
 
+        # Wired link to the hub (firmware "link uart"): a serial port such as "COM11" or
+        # "/dev/ttyUSB0". Needs pyserial; without serial_port the bridge uses Wi-Fi UDP.
+        self.serial_port: str = cfg.get("serial_port", "")
+        self.serial_baud = int(cfg.get("serial_baud", 460800))
+        self.ser = None
+        self._ser_lock = threading.Lock()
+        self.ser_lines: "queue.Queue[str]" = queue.Queue()
+
         self.udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.log_fp = open(self.log_path, "a", buffering=1) if self.log_path else None
         self.pcap_fp = None
@@ -200,11 +209,86 @@ class SureFlapBridge:
         return None
 
     def send_esp(self, cmd: str) -> None:
+        if self.ser is not None:
+            try:
+                with self._ser_lock:
+                    self.ser.write((cmd.strip() + "\n").encode())
+                self.log(f"SER -> {cmd}")
+            except Exception as e:  # pyserial raises SerialException / OSError
+                self.log(f"WARNING: serial write failed ({e}): {cmd}")
+            return
         if not self.esp_ip:
             self.log(f"UDP skipped (ESP32 IP not configured/discovered yet): {cmd}")
             return
         self.udp_tx.sendto(cmd.encode(), (self.esp_ip, self.esp_port))
         self.log(f"UDP -> {cmd}")
+
+    # ---- Wired serial link ----
+
+    def open_serial(self) -> None:
+        try:
+            import serial  # pyserial, only needed for the wired link
+        except ImportError:
+            raise SystemExit("serial_port is set but pyserial is missing: pip install pyserial")
+        ser = serial.Serial()
+        ser.port = self.serial_port
+        ser.baudrate = self.serial_baud
+        ser.timeout = 0.5
+        # Keep DTR/RTS released: on the DevKitC they drive EN/BOOT and would reset the hub.
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        self.ser = ser
+        threading.Thread(target=self._serial_reader, daemon=True).start()
+
+    def _serial_reader(self) -> None:
+        """Split the hub's serial output into lines for the main loop; reopen if unplugged."""
+        buf = b""
+        while True:
+            try:
+                chunk = self.ser.read(self.ser.in_waiting or 1)
+            except Exception as e:
+                self.ser_lines.put(f"! serial link lost ({e}), reopening")
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
+                time.sleep(2.0)
+                try:
+                    self.ser.open()
+                except Exception:
+                    pass
+                buf = b""
+                continue
+            if not chunk:
+                continue
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for raw in lines:
+                self.ser_lines.put(raw.decode("utf-8", errors="replace").rstrip("\r"))
+            if len(buf) > 4096:  # no newline in a long run: boot noise
+                buf = b""
+
+    def handle_serial_line(self, line: str) -> None:
+        """'S <status line>' as from UDP 17756, 'Z <frame hex>' as from ZEP, else hub console text."""
+        if line.startswith("S "):
+            self.handle_stat_line(line[2:].strip())
+        elif line.startswith("Z "):
+            if self.pcap_fp:
+                try:
+                    self.write_pcap(bytes.fromhex(line[2:].strip()))
+                except ValueError:
+                    pass
+        elif line.startswith("! "):
+            self.log(f"WARNING: {line[2:]}")
+        elif line.strip():
+            self.log(f"ESP {line.strip()}")
+
+    def write_pcap(self, frame: bytes) -> None:
+        ts = time.time()
+        sec, usec = int(ts), int((ts % 1) * 1_000_000)
+        self.pcap_fp.write(struct.pack("<IIII", sec, usec, len(frame), len(frame)) + frame)
+        self.pcap_fp.flush()
 
     def note_esp_ip(self, src_ip: str) -> None:
         if not src_ip or self.esp_ip:
@@ -1073,33 +1157,51 @@ code{{background:#0d1117;padding:2px 6px;border-radius:6px;font-size:12px;word-b
         if self.mqtt_enabled:
             self._start_mqtt()
 
-        z_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        z_sock.bind(("0.0.0.0", self.zep_port))
-        s_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s_sock.bind(("0.0.0.0", self.stat_port))
-
-        self.log(
-            f"Bridge listening on UDP {self.zep_port} (ZEP) and {self.stat_port} (status) -> ESP32 "
-            f"{self.esp_ip or '(auto-discover)'}:{self.esp_port}"
-        )
-        if self.active_hdr and self.esp_ip:
+        z_sock = s_sock = c_sock = None
+        if self.serial_port:
+            self.open_serial()
+            # flapctl and scripts keep sending UDP commands; forward them to the serial link.
+            c_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            c_sock.bind(("127.0.0.1", self.esp_port))
+            socks = [c_sock]
+            self.log(
+                f"Bridge listening on serial {self.serial_port} @ {self.serial_baud} baud "
+                f"(hub commands also accepted on UDP 127.0.0.1:{self.esp_port})"
+            )
+        else:
+            z_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            z_sock.bind(("0.0.0.0", self.zep_port))
+            s_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s_sock.bind(("0.0.0.0", self.stat_port))
+            socks = [z_sock, s_sock]
+            self.log(
+                f"Bridge listening on UDP {self.zep_port} (ZEP) and {self.stat_port} (status) -> ESP32 "
+                f"{self.esp_ip or '(auto-discover)'}:{self.esp_port}"
+            )
+        if self.active_hdr and (self.esp_ip or self.ser is not None):
             self.push_key_to_esp(self.active_hdr)
 
         last_poll = 0.0
         last_push = 0.0
         while True:
-            rlist, _, _ = select.select([z_sock, s_sock], [], [], 0.5)
+            rlist, _, _ = select.select(socks, [], [], 0.1 if self.ser is not None else 0.5)
             for sock in rlist:
                 data, addr = sock.recvfrom(4096)
-                if sock is s_sock:
+                if sock is c_sock:
+                    cmd = data.decode("utf-8", errors="replace").strip()
+                    if cmd:
+                        self.send_esp(cmd)
+                elif sock is s_sock:
                     self.note_esp_ip(addr[0])
                     self.handle_stat_line(data.decode("utf-8", errors="replace").strip())
                 elif self.pcap_fp and len(data) > 32 and data[:2] == b"EX":
-                    frame = data[32 : 32 + data[31]]
-                    ts = time.time()
-                    sec, usec = int(ts), int((ts % 1) * 1_000_000)
-                    self.pcap_fp.write(struct.pack("<IIII", sec, usec, len(frame), len(frame)) + frame)
-                    self.pcap_fp.flush()
+                    self.write_pcap(data[32 : 32 + data[31]])
+            while True:
+                try:
+                    line = self.ser_lines.get_nowait()
+                except queue.Empty:
+                    break
+                self.handle_serial_line(line)
 
             now = time.time()
             self.check_flap_timeout()
@@ -1162,8 +1264,14 @@ def _load_config(path: str) -> dict:
 def main():
     ap = argparse.ArgumentParser(description="SureFlap ESP32-C5 Local Bridge")
     ap.add_argument("-c", "--config", default=os.environ.get("SUREFLAP_CONFIG", "config.json"))
+    ap.add_argument("--serial", help="Use the wired link on this serial port (e.g. COM11) instead of Wi-Fi")
+    ap.add_argument("--baud", type=int, help="Wired link baud rate (default 460800)")
     args = ap.parse_args()
     cfg = _load_config(args.config)
+    if args.serial:
+        cfg["serial_port"] = args.serial
+    if args.baud:
+        cfg["serial_baud"] = args.baud
     SureFlapBridge(cfg).run()
 
 

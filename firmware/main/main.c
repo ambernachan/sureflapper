@@ -14,6 +14,13 @@
 //   setkey <hdr4> <k4..k11_16> <chk12_2>
 //   getkey | cancel | sink <ipv4> | wifi <ssid> <pass> | factoryreset
 //   lock <ch> | hop [dwell_ms] | kb <i> <v> | ota http://<sink_ip>:<port>/path
+//   link uart|wifi   (persisted; reboots)
+//
+// Wired link (always on): UART0 = the DevKitC "UART" USB port (GPIO16 TX, GPIO17 RX,
+// 460800 8N1). Out: "S <status line>" and "Z <frame hex>"; in: the commands above, one
+// per line. Status lines and commands also work on the native USB console. With
+// "link uart" Wi-Fi is never started, so the shared 2.4 GHz radio listens to the flap
+// full-time (Wi-Fi coexistence forced timed RX windows that missed most check-ins).
 
 #include <string.h>
 #include <stdlib.h>
@@ -39,6 +46,10 @@
 #include "lwip/sockets.h"
 #include "led_strip.h"
 #include "esp_rom_sys.h"
+#include "freertos/semphr.h"
+#include "driver/uart.h"
+#include <unistd.h>
+#include <fcntl.h>
 
 // ESP32-C6 802.15.4 timing and power (found by sniffing a Cat Flap Connect):
 // the flap only listens again a few ms after it transmits. The C6 answers in
@@ -681,22 +692,44 @@ static void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 }
 
+// ---- Wired link ------------------------------------------------------------
+#define LINK_UART      UART_NUM_0
+#define LINK_UART_TX   16
+#define LINK_UART_RX   17
+#define LINK_BAUD      460800
+static bool link_uart;      // NVS "link" = 1: Wi-Fi off, wired link only
+static bool link_uart_ok;   // UART0 driver installed
+
+// One line out on the wired link, and (usb) mirrored on the native USB console.
+static void link_out(const char *pre, const char *s, int n, bool usb)
+{
+    char o[340];
+    int k = snprintf(o, sizeof o, "%s%.*s\n", pre, n, s);
+    if (k >= (int)sizeof o) { k = (int)sizeof o - 1; o[k - 1] = '\n'; }
+    if (link_uart_ok) uart_write_bytes(LINK_UART, o, k);
+    if (usb) { fwrite(o, 1, k, stdout); fflush(stdout); }
+}
+
 static void hub_log(const char *ev, const uint8_t *p, int n)
 {
-    if (stat_sock < 0 || !wifi_up) return;
     char b[300];
     int k = snprintf(b, sizeof b, "HUB rssi=%d tx[ok=%u acked=%u fail=%u err=%u] %s",
                      last_rssi, (unsigned)tx_ok, (unsigned)tx_acked, (unsigned)tx_fail, (unsigned)tx_err, ev);
+    if (k > (int)sizeof b - 1) k = (int)sizeof b - 1;
     for (int i = 0; i < n && k < (int)sizeof b - 3; i++) k += snprintf(b + k, sizeof b - k, "%02x", p[i]);
+    link_out("S ", b, k, true);
+    if (stat_sock < 0 || !wifi_up) return;
     sendto(stat_sock, b, k, MSG_DONTWAIT, (struct sockaddr *)&stat_to, sizeof(stat_to));
     sendto(stat_sock, b, k, MSG_DONTWAIT, (struct sockaddr *)&stat_to, sizeof(stat_to));
 }
 
 static void hub_log_str(const char *ev, const char *t)
 {
-    if (stat_sock < 0 || !wifi_up) return;
     char b[180];
     int k = snprintf(b, sizeof b, "HUB %s%s", ev, t);
+    if (k > (int)sizeof b - 1) k = (int)sizeof b - 1;
+    link_out("S ", b, k, true);
+    if (stat_sock < 0 || !wifi_up) return;
     sendto(stat_sock, b, k, MSG_DONTWAIT, (struct sockaddr *)&stat_to, sizeof(stat_to));
 }
 
@@ -986,6 +1019,12 @@ static void send_task(void *a)
         led_rx = true;
         if (f.ch == cur_ch) hub_handle(&f);
         crumb[0] = 3;
+        if (link_uart_ok) {
+            char z[2 * 127 + 1];
+            int k = 0;
+            for (int i = 0; i < f.len && i < 127; i++) k += snprintf(z + k, sizeof z - k, "%02x", f.d[i]);
+            link_out("Z ", z, k, false);
+        }
         if (!wifi_up) continue;
 
         memcpy(pkt, "EX", 2);
@@ -1019,7 +1058,9 @@ static void stat_msg(int s, struct sockaddr_in *to)
     int n = snprintf(b, sizeof b, "STAT up=%d hop=%d dwell=%u cur=%u total=%u dropped=%u |",
                      wifi_up, hopping, (unsigned)dwell_ms, cur_ch, (unsigned)total, (unsigned)dropped);
     for (int c = 11; c <= 26; c++) n += snprintf(b + n, sizeof b - n, " %d:%u", c, (unsigned)per_ch[c]);
-    sendto(s, b, n, 0, (struct sockaddr *)to, sizeof *to);
+    if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
+    link_out("S ", b, n, false);
+    if (wifi_up) sendto(s, b, n, 0, (struct sockaddr *)to, sizeof *to);
 }
 
 static volatile uint32_t hb;
@@ -1142,6 +1183,155 @@ static const char *parse_token(const char *p, char *out, size_t max_len)
     return p;
 }
 
+static SemaphoreHandle_t cmd_lock;
+
+// One command line, from UDP, the wired link or the USB console.
+static void handle_cmd(char *b)
+{
+    int n = strlen(b);
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == ' ')) b[--n] = 0;
+    if (n == 0) return;
+    xSemaphoreTake(cmd_lock, portMAX_DELAY);
+    unsigned v;
+    if (sscanf(b, "lock %u", &v) == 1 && v >= 11 && v <= 26) {
+        hopping = false;
+        set_ch(v);
+    } else if (sscanf(b, "hop %u", &v) == 1) {
+        dwell_ms = v < 200 ? 200 : v;
+        hopping = true;
+    } else if (!strncmp(b, "kb ", 3)) {
+        int i = 0, x = 0;
+        if (sscanf(b + 3, "%d %d", &i, &x) == 2 && i >= 0 && i < 12) {
+            kb[i] = x;
+            char t[72];
+            snprintf(t, sizeof t, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                     kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7], kb[8], kb[9], kb[10], kb[11]);
+            hub_log_str("knobs ", t);
+        }
+    } else if (!strncmp(b, "setlock ", 8)) {
+        char arg[32] = "";
+        unsigned op = 0x02;
+        int retries = 3;
+        if (sscanf(b + 8, "%31s %x %d", arg, &op, &retries) >= 1) {
+            int mode = -1;
+            if (isdigit((unsigned char)arg[0])) mode = atoi(arg);
+            else if (!strcasecmp(arg, "unlocked") || !strcasecmp(arg, "open")) mode = 0;
+            else if (!strcasecmp(arg, "keepin") || !strcasecmp(arg, "keep_in") || !strcasecmp(arg, "in")) mode = 1;
+            else if (!strcasecmp(arg, "keepout") || !strcasecmp(arg, "keep_out") || !strcasecmp(arg, "out")) mode = 2;
+            else if (!strcasecmp(arg, "locked") || !strcasecmp(arg, "both")) mode = 3;
+            else if (!strcasecmp(arg, "curfew")) mode = 4;
+            if (mode >= 0 && mode <= 4) queue_writereg1(36, (uint8_t)mode, (uint8_t)op, retries);
+            else hub_log_str("cmd-err ", "bad setlock mode");
+        }
+    } else if (!strncmp(b, "writereg ", 9)) {
+        unsigned reg = 0, val = 0, op = 0x02;
+        int retries = 3;
+        if (sscanf(b + 9, "%u %i %x %d", &reg, (int *)&val, &op, &retries) >= 2 && reg <= 0xffff && val <= 0xff) {
+            queue_writereg1((uint16_t)reg, (uint8_t)val, (uint8_t)op, retries);
+        } else {
+            hub_log_str("cmd-err ", "usage: writereg <reg> <val> [op_hex] [retries]");
+        }
+    } else if (!strncmp(b, "txraw ", 6)) {
+        char hex[140] = "";
+        int retries = 2;
+        if (sscanf(b + 6, "%139s %d", hex, &retries) >= 1) {
+            uint8_t raw[64];
+            int rlen = parse_hex_bytes(hex, raw, sizeof raw);
+            if (rlen >= 2) {
+                taskENTER_CRITICAL(&cmd_mux);
+                memcpy(cmd_buf, raw, rlen);
+                cmd_len = rlen;
+                cmd_retries = retries > 0 ? retries : 1;
+                cmd_auto_seq = (raw[0] == 0x01 && raw[1] == 0x00);
+                cmd_waiting_ack = false;
+                taskEXIT_CRITICAL(&cmd_mux);
+                hub_log("cmd-queued ", raw, rlen);
+            } else {
+                hub_log_str("cmd-err ", "bad txraw hex");
+            }
+        }
+    } else if (!strncmp(b, "setkey ", 7)) {
+        char h1[16] = "", h2[32] = "", h3[8] = "";
+        if (sscanf(b + 7, "%15s %31s %7s", h1, h2, h3) == 3) {
+            uint8_t th[2], tk[8], tc[1];
+            if (parse_hex_bytes(h1, th, 2) == 2 && parse_hex_bytes(h2, tk, 8) == 8 && parse_hex_bytes(h3, tc, 1) == 1) {
+                taskENTER_CRITICAL(&cmd_mux);
+                sess_hdr[0] = th[0]; sess_hdr[1] = th[1];
+                memcpy(sess_k + 4, tk, 8);
+                sess_chk12 = tc[0];
+                sess_valid = true;
+                taskEXIT_CRITICAL(&cmd_mux);
+                log_key_state();
+            }
+        }
+    } else if (!strncmp(b, "getkey", 6)) {
+        log_key_state();
+    } else if (!strncmp(b, "cancel", 6)) {
+        taskENTER_CRITICAL(&cmd_mux);
+        cmd_retries = 0;
+        cmd_waiting_ack = false;
+        taskEXIT_CRITICAL(&cmd_mux);
+        hub_log_str("cmd ", "cancelled");
+    } else if (!strncmp(b, "sink ", 5)) {
+        char ip[20] = "";
+        struct in_addr tmp;
+        if (sscanf(b + 5, "%19s", ip) == 1 && inet_pton(AF_INET, ip, &tmp) == 1) {
+            strncpy(g_cfg.sink_ip, ip, sizeof(g_cfg.sink_ip) - 1);
+            cfg_save();
+            update_sink_addrs();
+            hub_log_str("sink ", g_cfg.sink_ip);
+        }
+    } else if (!strncmp(b, "wifi ", 5)) {
+        char ssid[33] = "", pass[65] = "";
+        const char *rest = parse_token(b + 5, ssid, sizeof ssid);
+        if (rest && ssid[0]) {
+            parse_token(rest, pass, sizeof pass);
+            strncpy(g_cfg.wifi5_ssid, ssid, sizeof(g_cfg.wifi5_ssid) - 1);
+            strncpy(g_cfg.wifi5_pass, pass, sizeof(g_cfg.wifi5_pass) - 1);
+            strncpy(g_cfg.wifi2_ssid, ssid, sizeof(g_cfg.wifi2_ssid) - 1);
+            strncpy(g_cfg.wifi2_pass, pass, sizeof(g_cfg.wifi2_pass) - 1);
+            cfg_save();
+            hub_log_str("wifi-saved ", g_cfg.wifi5_ssid);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
+    } else if (!strcmp(b, "factoryreset")) {
+        nvs_handle_t nh;
+        if (nvs_open(NVS_NS, NVS_READWRITE, &nh) == ESP_OK) {
+            nvs_erase_all(nh);
+            nvs_commit(nh);
+            nvs_close(nh);
+        }
+        hub_log_str("cfg ", "erased-rebooting");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+    } else if (!strncmp(b, "ota http://", 11)) {
+        char expected[48];
+        snprintf(expected, sizeof expected, "ota http://%s:", g_cfg.sink_ip);
+        if (!strncmp(b, expected, strlen(expected))) {
+            xTaskCreate(ota_task, "ota", 8192, strdup(b + 4), 5, NULL);
+        }
+    } else if (!strncmp(b, "link ", 5)) {
+        int want = !strcmp(b + 5, "uart") ? 1 : !strcmp(b + 5, "wifi") ? 0 : -1;
+        if (want < 0) {
+            hub_log_str("cmd-err ", "usage: link uart|wifi");
+        } else {
+            nvs_handle_t nh;
+            if (nvs_open(NVS_NS, NVS_READWRITE, &nh) == ESP_OK) {
+                nvs_set_u8(nh, "link", (uint8_t)want);
+                nvs_commit(nh);
+                nvs_close(nh);
+            }
+            hub_log_str("link-saved ", want ? "uart, rebooting with Wi-Fi off" : "wifi, rebooting");
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
+    } else {
+        hub_log_str("cmd-err ", "unknown command");
+    }
+    xSemaphoreGive(cmd_lock);
+}
+
 static void ctrl_task(void *a)
 {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1153,137 +1343,77 @@ static void ctrl_task(void *a)
     char b[200];
     for (;;) {
         crumb[1] = 1;
-        int n = recvfrom(s, b, sizeof b - 1, 0, NULL, NULL);
+        int n = s >= 0 ? recvfrom(s, b, sizeof b - 1, 0, NULL, NULL) : -1;
         crumb[1] = 2;
         if (n > 0) {
             b[n] = 0;
-            while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == ' ')) b[--n] = 0;
-            unsigned v;
-            if (sscanf(b, "lock %u", &v) == 1 && v >= 11 && v <= 26) {
-                hopping = false;
-                set_ch(v);
-            } else if (sscanf(b, "hop %u", &v) == 1) {
-                dwell_ms = v < 200 ? 200 : v;
-                hopping = true;
-            } else if (!strncmp(b, "kb ", 3)) {
-                int i = 0, x = 0;
-                if (sscanf(b + 3, "%d %d", &i, &x) == 2 && i >= 0 && i < 12) {
-                    kb[i] = x;
-                    char t[72];
-                    snprintf(t, sizeof t, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-                             kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7], kb[8], kb[9], kb[10], kb[11]);
-                    hub_log_str("knobs ", t);
-                }
-            } else if (!strncmp(b, "setlock ", 8)) {
-                char arg[32] = "";
-                unsigned op = 0x02;
-                int retries = 3;
-                if (sscanf(b + 8, "%31s %x %d", arg, &op, &retries) >= 1) {
-                    int mode = -1;
-                    if (isdigit((unsigned char)arg[0])) mode = atoi(arg);
-                    else if (!strcasecmp(arg, "unlocked") || !strcasecmp(arg, "open")) mode = 0;
-                    else if (!strcasecmp(arg, "keepin") || !strcasecmp(arg, "keep_in") || !strcasecmp(arg, "in")) mode = 1;
-                    else if (!strcasecmp(arg, "keepout") || !strcasecmp(arg, "keep_out") || !strcasecmp(arg, "out")) mode = 2;
-                    else if (!strcasecmp(arg, "locked") || !strcasecmp(arg, "both")) mode = 3;
-                    else if (!strcasecmp(arg, "curfew")) mode = 4;
-                    if (mode >= 0 && mode <= 4) queue_writereg1(36, (uint8_t)mode, (uint8_t)op, retries);
-                    else hub_log_str("cmd-err ", "bad setlock mode");
-                }
-            } else if (!strncmp(b, "writereg ", 9)) {
-                unsigned reg = 0, val = 0, op = 0x02;
-                int retries = 3;
-                if (sscanf(b + 9, "%u %i %x %d", &reg, (int *)&val, &op, &retries) >= 2 && reg <= 0xffff && val <= 0xff) {
-                    queue_writereg1((uint16_t)reg, (uint8_t)val, (uint8_t)op, retries);
-                } else {
-                    hub_log_str("cmd-err ", "usage: writereg <reg> <val> [op_hex] [retries]");
-                }
-            } else if (!strncmp(b, "txraw ", 6)) {
-                char hex[140] = "";
-                int retries = 2;
-                if (sscanf(b + 6, "%139s %d", hex, &retries) >= 1) {
-                    uint8_t raw[64];
-                    int rlen = parse_hex_bytes(hex, raw, sizeof raw);
-                    if (rlen >= 2) {
-                        taskENTER_CRITICAL(&cmd_mux);
-                        memcpy(cmd_buf, raw, rlen);
-                        cmd_len = rlen;
-                        cmd_retries = retries > 0 ? retries : 1;
-                        cmd_auto_seq = (raw[0] == 0x01 && raw[1] == 0x00);
-                        cmd_waiting_ack = false;
-                        taskEXIT_CRITICAL(&cmd_mux);
-                        hub_log("cmd-queued ", raw, rlen);
-                    } else {
-                        hub_log_str("cmd-err ", "bad txraw hex");
-                    }
-                }
-            } else if (!strncmp(b, "setkey ", 7)) {
-                char h1[16] = "", h2[32] = "", h3[8] = "";
-                if (sscanf(b + 7, "%15s %31s %7s", h1, h2, h3) == 3) {
-                    uint8_t th[2], tk[8], tc[1];
-                    if (parse_hex_bytes(h1, th, 2) == 2 && parse_hex_bytes(h2, tk, 8) == 8 && parse_hex_bytes(h3, tc, 1) == 1) {
-                        taskENTER_CRITICAL(&cmd_mux);
-                        sess_hdr[0] = th[0]; sess_hdr[1] = th[1];
-                        memcpy(sess_k + 4, tk, 8);
-                        sess_chk12 = tc[0];
-                        sess_valid = true;
-                        taskEXIT_CRITICAL(&cmd_mux);
-                        log_key_state();
-                    }
-                }
-            } else if (!strncmp(b, "getkey", 6)) {
-                log_key_state();
-            } else if (!strncmp(b, "cancel", 6)) {
-                taskENTER_CRITICAL(&cmd_mux);
-                cmd_retries = 0;
-                cmd_waiting_ack = false;
-                taskEXIT_CRITICAL(&cmd_mux);
-                hub_log_str("cmd ", "cancelled");
-            } else if (!strncmp(b, "sink ", 5)) {
-                char ip[20] = "";
-                struct in_addr tmp;
-                if (sscanf(b + 5, "%19s", ip) == 1 && inet_pton(AF_INET, ip, &tmp) == 1) {
-                    strncpy(g_cfg.sink_ip, ip, sizeof(g_cfg.sink_ip) - 1);
-                    cfg_save();
-                    update_sink_addrs();
-                    hub_log_str("sink ", g_cfg.sink_ip);
-                }
-            } else if (!strncmp(b, "wifi ", 5)) {
-                char ssid[33] = "", pass[65] = "";
-                const char *rest = parse_token(b + 5, ssid, sizeof ssid);
-                if (rest && ssid[0]) {
-                    parse_token(rest, pass, sizeof pass);
-                    strncpy(g_cfg.wifi5_ssid, ssid, sizeof(g_cfg.wifi5_ssid) - 1);
-                    strncpy(g_cfg.wifi5_pass, pass, sizeof(g_cfg.wifi5_pass) - 1);
-                    strncpy(g_cfg.wifi2_ssid, ssid, sizeof(g_cfg.wifi2_ssid) - 1);
-                    strncpy(g_cfg.wifi2_pass, pass, sizeof(g_cfg.wifi2_pass) - 1);
-                    cfg_save();
-                    hub_log_str("wifi-saved ", g_cfg.wifi5_ssid);
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    esp_restart();
-                }
-            } else if (!strcmp(b, "factoryreset")) {
-                nvs_handle_t nh;
-                if (nvs_open(NVS_NS, NVS_READWRITE, &nh) == ESP_OK) {
-                    nvs_erase_all(nh);
-                    nvs_commit(nh);
-                    nvs_close(nh);
-                }
-                hub_log_str("cfg ", "erased-rebooting");
-                vTaskDelay(pdMS_TO_TICKS(500));
-                esp_restart();
-            } else if (!strncmp(b, "ota http://", 11)) {
-                char expected[48];
-                snprintf(expected, sizeof expected, "ota http://%s:", g_cfg.sink_ip);
-                if (!strncmp(b, expected, strlen(expected))) {
-                    xTaskCreate(ota_task, "ota", 8192, strdup(b + 4), 5, NULL);
-                }
-            }
+            handle_cmd(b);
+        } else if (s < 0) {
+            vTaskDelay(pdMS_TO_TICKS(10000));   // no socket: keep the 10 s heartbeat
         }
         hb++;
         crumb[1] = 3;
-        if (wifi_up) stat_msg(s, &stat_to);
+        stat_msg(s, &stat_to);
         crumb[1] = 4;
     }
+}
+
+// Collect bytes into lines and run each line as a command.
+static void feed_line(char *line, int *len, int cap, char c)
+{
+    if (c == '\n' || c == '\r') {
+        if (*len > 0) { line[*len] = 0; handle_cmd(line); }
+        *len = 0;
+    } else if (*len < cap - 1) {
+        line[(*len)++] = c;
+    }
+}
+
+static void link_uart_rx_task(void *a)
+{
+    char line[200];
+    int len = 0;
+    uint8_t buf[64];
+    for (;;) {
+        int n = uart_read_bytes(LINK_UART, buf, sizeof buf, pdMS_TO_TICKS(1000));
+        for (int i = 0; i < n; i++) feed_line(line, &len, sizeof line, (char)buf[i]);
+    }
+}
+
+// Native USB console input. Non-blocking: the IDF VFS read then returns at once.
+static void usb_rx_task(void *a)
+{
+    char line[200];
+    int len = 0;
+    char buf[64];
+    int fd = fileno(stdin);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (;;) {
+        int n = read(fd, buf, sizeof buf);
+        for (int i = 0; i < n; i++) feed_line(line, &len, sizeof line, buf[i]);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void link_start(void)
+{
+    const uart_config_t uc = {
+        .baud_rate = LINK_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    if (uart_driver_install(LINK_UART, 1024, 8192, 0, NULL, 0) == ESP_OK &&
+        uart_param_config(LINK_UART, &uc) == ESP_OK &&
+        uart_set_pin(LINK_UART, LINK_UART_TX, LINK_UART_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK) {
+        link_uart_ok = true;
+        xTaskCreate(link_uart_rx_task, "link_rx", 4096, NULL, 4, NULL);
+    } else {
+        ESP_LOGE(TAG, "wired link: UART0 setup failed");
+    }
+    xTaskCreate(usb_rx_task, "usb_rx", 4096, NULL, 1, NULL);
 }
 
 static void wd_task(void *a)
@@ -1294,8 +1424,16 @@ static void wd_task(void *a)
         esp_task_wdt_reset();
         crumb[2] = 1;
         vTaskDelay(pdMS_TO_TICKS(5000));
-        if (wifi_up && !told) {
+        if (link_uart) {
+            // Wired link mode: no Wi-Fi to wait for.
+            static int run;
+            run += 5;
+            start_154();
+            if (run == 20) { esp_ota_mark_app_valid_cancel_rollback(); fail5 = 0; }
+        }
+        if ((wifi_up || link_uart) && !told) {
             told = 1;
+            hub_log_str("link ", link_uart ? "uart (Wi-Fi off)" : "wifi");
             uint8_t r = (uint8_t)esp_reset_reason();
             hub_log("boot-reset-reason ", &r, 1);
             hub_log("boot-crumbs ", prev_crumb, 4);
@@ -1328,7 +1466,7 @@ static void wd_task(void *a)
         if (up >= 10 && radio_paused) radio_cmd = 2;
         if (up >= 10) start_154();
         if (up == 20) { esp_ota_mark_app_valid_cancel_rollback(); fail5 = 0; }
-        if (down >= (use5g ? 90 : 180)) {
+        if (!link_uart && down >= (use5g ? 90 : 180)) {
             crumb[3] = 1;
             if (fail5 < 250) fail5++;
             esp_restart();
@@ -1358,21 +1496,41 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
+    nvs_handle_t lh;
+    uint8_t lv = 0;
+    if (nvs_open(NVS_NS, NVS_READONLY, &lh) == ESP_OK) {
+        nvs_get_u8(lh, "link", &lv);
+        nvs_close(lh);
+    }
+    link_uart = (lv == 1);
+    cmd_lock = xSemaphoreCreateMutex();
+    link_start();
+
     status_led_start();
     cfg_load();
     memcpy(hub_mac, g_cfg.hub_mac, 8);
-    if (!cfg_is_ready()) {
+    if (!link_uart && !cfg_is_ready()) {
         run_setup_portal(0);
     }
     // Recovery guard: after 2x 5 GHz + 1x 2.4 GHz failed boot cycles, open setup portal for 5 min
     // so mistyped Wi-Fi credentials can be fixed without USB, while still auto-retrying after outages.
-    if (fail5 >= 3) {
+    if (!link_uart && fail5 >= 3) {
         fail5 = 0;
         run_setup_portal(300);
     }
 
     q = xQueueCreate(64, sizeof(rxf_t));
-    wifi_start();
+    if (link_uart) {
+        // No Wi-Fi: the 802.15.4 radio has the antenna to itself and listens full-time.
+        // lwIP still runs (no interface) so the UDP control task idles harmlessly.
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+        kb[6] = 0;
+        led_wifi = true;   // green heartbeat: the wired link is the "network"
+        ESP_LOGW(TAG, "link uart: Wi-Fi off, wired link on UART0 %d baud", LINK_BAUD);
+    } else {
+        wifi_start();
+    }
     xTaskCreate(send_task, "send", 8192, NULL, 6, NULL);
     xTaskCreate(ctrl_task, "ctrl", 6144, NULL, 4, NULL);
     xTaskCreate(wd_task, "wd", 4096, NULL, 3, NULL);

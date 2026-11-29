@@ -112,6 +112,9 @@ def main():
     p_wifi.add_argument("ssid")
     p_wifi.add_argument("password")
 
+    p_link = sub.add_parser("link", help="Hub link: 'uart' (wired, Wi-Fi off) or 'wifi' (it reboots)")
+    p_link.add_argument("mode", choices=["uart", "wifi"])
+
     args = ap.parse_args()
     cfg = {}
     if os.path.isfile(args.config):
@@ -127,7 +130,9 @@ def main():
             sys.exit(f"No state file at {state_path}; is the bridge running with this config?")
         print_status(state)
         return
-    ip = args.ip or os.environ.get("ESP32_IP") or cfg.get("esp32_ip") or state.get("esp32_ip")
+    # With the wired link the bridge forwards UDP commands from 127.0.0.1 to the serial port.
+    wired = "127.0.0.1" if cfg.get("serial_port") else None
+    ip = args.ip or os.environ.get("ESP32_IP") or wired or cfg.get("esp32_ip") or state.get("esp32_ip")
     port = args.port or int(cfg.get("esp32_ctrl_port", 17755))
     if not ip:
         sys.exit("Error: provide --ip, set ESP32_IP env var, or set esp32_ip in config.json")
@@ -141,6 +146,10 @@ def main():
             s.sendto(cmd.encode(), (ip, port))
             time.sleep(1.0)
         print(f"-> {ip}:{port}  wifi \"{args.ssid}\" (password hidden), sent 10x; the hub reboots onto it")
+        return
+    if args.cmd == "link":
+        send_udp(ip, port, f"link {args.mode}")
+        print("The hub saves this and reboots. For 'uart', run the bridge with serial_port set.")
         return
     if args.cmd == "lock":
         send_udp(ip, port, f"setlock {args.mode}")

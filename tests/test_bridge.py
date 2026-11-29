@@ -719,5 +719,47 @@ class TestWebFlasherAndOtaServer(BridgeTestBase):
         self.assertEqual(len(bridge.sent_udp), 1)
 
 
+class FakeSerial:
+    def __init__(self):
+        self.written = b""
+
+    def write(self, data: bytes) -> int:
+        self.written += data
+        return len(data)
+
+
+class TestSerialLink(BridgeTestBase):
+    """Wired link: hub lines 'S ...' / 'Z ...' in, command lines out."""
+
+    def test_status_line_goes_to_stat_handler(self):
+        bridge = self.make_bridge()
+        bridge.handle_stat_line = MagicMock()
+        bridge.handle_serial_line("S HUB rssi=-50 tx[ok=1 acked=1 fail=0 err=0] online 0801")
+        bridge.handle_stat_line.assert_called_once_with("HUB rssi=-50 tx[ok=1 acked=1 fail=0 err=0] online 0801")
+
+    def test_frame_line_goes_to_pcap(self):
+        import io
+        bridge = self.make_bridge()
+        bridge.pcap_fp = io.BytesIO()
+        bridge.handle_serial_line("Z 41c8a1213412ff")
+        rec = bridge.pcap_fp.getvalue()
+        self.assertEqual(rec[16:], bytes.fromhex("41c8a1213412ff"))
+        self.assertEqual(rec[8:12], (7).to_bytes(4, "little"))
+
+    def test_console_noise_is_not_a_status_line(self):
+        bridge = self.make_bridge()
+        bridge.handle_stat_line = MagicMock()
+        bridge.handle_serial_line("W (1234) sureflap: 802.15.4 started on ch 15")
+        bridge.handle_serial_line("Z not-hex")
+        bridge.handle_stat_line.assert_not_called()
+
+    def test_commands_are_written_as_lines(self):
+        bridge = self.make_bridge()
+        bridge.ser = FakeSerial()
+        sb.SureFlapBridge.send_esp(bridge, "kb 9 1")
+        sb.SureFlapBridge.send_esp(bridge, "txraw 0100c08c 3\n")
+        self.assertEqual(bridge.ser.written, b"kb 9 1\ntxraw 0100c08c 3\n")
+
+
 if __name__ == "__main__":
     unittest.main()

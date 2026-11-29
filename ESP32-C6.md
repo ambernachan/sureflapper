@@ -48,6 +48,28 @@ Then run the bridge from `bridge/`, for example with plain Python:
 Enter a 2.4 GHz network in the setup portal (primary SSID; leave the fallback
 empty). Do not use the web flasher.
 
+## Wired link (UART, Wi-Fi off)
+The C6 has one 2.4 GHz radio for Wi-Fi and 802.15.4. With Wi-Fi on, the hub
+listens to the flap only in short timed windows and misses most check-ins, and
+UDP commands get lost. The wired link avoids both:
+
+1. Connect the board's **UART** port (CP2102N) to the bridge machine as well.
+   On Windows, install the Silicon Labs CP210x driver if the port shows up as
+   "CP2102N USB to UART Bridge Controller" with an error (code 28).
+2. Install pyserial for the bridge: `pip install pyserial`.
+3. Switch the hub: `python flapctl.py -c data/config.json link uart` (it reboots
+   with Wi-Fi off; `link wifi` switches back, `factoryreset` also resets it).
+4. Run the bridge on the port:
+   `python sureflap_bridge.py -c data/config.json --serial COM11`
+   (or set `"serial_port"` in the config). `flapctl` then sends its commands to
+   the bridge on 127.0.0.1, which forwards them.
+
+The link runs at 460800 baud, 8N1, on UART0 (GPIO16 TX, GPIO17 RX). The hub
+sends `S <status line>` and `Z <frame hex>` lines and reads one command per line.
+Status lines and commands also work on the native USB console, so the bridge
+can use that port instead (`--serial COM9`) if there is no second cable.
+Opening the port keeps DTR/RTS released, so it does not reset the hub.
+
 ## Pairing
 1. Wait until the LED blinks green and the bridge shows status lines.
 2. Press the flap's pairing button. A flap that already has a session keeps it
@@ -56,11 +78,12 @@ empty). Do not use the web flasher.
 3. The bridge log shows `beaconreq` → `assoc` → `start` → `online` every ~5.6 s.
 
 ## Known issues
-- Commands from the bridge to the hub (UDP 17755) arrive unreliably on this
-  setup even when ping works; sometimes only after many retries. The bridge
-  uses the same path for `setkey` and lock commands. Not yet investigated.
+- Over Wi-Fi, commands from the bridge to the hub (UDP 17755) arrive
+  unreliably and the hub misses about 2 of 3 flap check-ins (timed RX windows
+  for Wi-Fi coexistence). Use the wired link above.
 - Weak Wi-Fi makes everything worse; a nearby 2.4 GHz access point helped.
 
 ## Warnings
-- UDP control port 17755 does not authenticate senders.
+- UDP control port 17755 does not authenticate senders. With the wired link
+  the hub has no network, and the bridge's forwarder listens on 127.0.0.1 only.
 - Do not rely on this as the only safeguard for a pet.
