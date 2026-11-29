@@ -57,10 +57,11 @@ class Session:
         self.k: Dict[int, int] = {int(i): v for i, v in data.get("k", {}).items()}
         self.booted: bool = bool(data.get("booted", False))
         self.tags: Dict[str, Dict[str, int]] = data.get("tags", {})
+        self.dirs: Dict[str, List[str]] = data.get("dirs", {})
 
     def to_json(self) -> dict:
         return {"k": {str(i): v for i, v in sorted(self.k.items())}, "booted": self.booted,
-                "tags": self.tags}
+                "tags": self.tags, "dirs": self.dirs}
 
     def known(self, *pos: int) -> bool:
         return all(p in self.k for p in pos)
@@ -132,6 +133,24 @@ class FlapDecoder:
                 for p, v in zip(tag, key):
                     s.set(p, v)
                 self.log(f"flapframes: learned chip key bytes {tag[0]}..{tag[-1]} for session {hdr}")
+        # Direction key bytes: both plain bytes are 0, 1 or 2 and the pair is a
+        # known direction. Once one key pair fits every ciphertext seen, use it.
+        for start, msg_len in self._messages(s, b):
+            if msg_len < 18 or not s.known(start) or (b[start] ^ s.k[start]) != 0x13:
+                continue
+            d0, d1 = start + 16, start + 17
+            if s.known(d0, d1):
+                continue
+            dirs = s.dirs.setdefault(str(start), [])
+            ct = b[d0:d1 + 1].hex()
+            if ct not in dirs:
+                dirs.append(ct)
+                changed = True
+            pair = self._direction_key([bytes.fromhex(c) for c in dirs])
+            if pair is not None:
+                s.set(d0, pair[0])
+                s.set(d1, pair[1])
+                self.log(f"flapframes: learned direction key bytes {d0},{d1} for session {hdr}")
         if changed:
             self._save(hdr)
         return changed
@@ -160,6 +179,15 @@ class FlapDecoder:
                 if any(bytes(x ^ y for x, y in zip(p, key)) == bytes(7) for p in cts if p != o):
                     return key
         return None
+
+    @staticmethod
+    def _direction_key(cts: List[bytes]) -> Optional[tuple]:
+        """Return the single (k16, k17) that maps every ciphertext to a known direction."""
+        if len(cts) < 3:
+            return None
+        fits = [(k0, k1) for k0 in range(256) for k1 in range(256)
+                if all((((c[0] ^ k0) << 8) | (c[1] ^ k1)) in DIRECTIONS for c in cts)]
+        return fits[0] if len(fits) == 1 else None
 
     def _messages(self, s: Session, b: bytes):
         """Yield (start, length) of each message whose length byte is known."""

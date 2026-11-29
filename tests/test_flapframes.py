@@ -61,6 +61,24 @@ class FlapFramesTest(unittest.TestCase):
         out = dec.handle(frame(4, movement(9, CHIP)))
         self.assertEqual(out[0]["pet"], "Cat")
 
+    def test_learns_direction_from_three_kinds(self):
+        dec = ff.FlapDecoder({}, {}, log=lambda *_: None)
+        dec.handle(frame(1, msg(0x0B, 0, 67, {})))
+        seq = [(b"\x01\x01", "In"), (b"\x02\x02", "Status2"), (b"\x00\x00", "Out"), (b"\x02\x01", "LookedIn")]
+        out = None
+        for i, (d, _) in enumerate(seq):
+            out = dec.handle(frame(2 + i, msg(0x13, 7 + i, 30, {16: d})))
+        self.assertEqual(out[0]["direction"], "LookedIn")
+        out = dec.handle(frame(9, msg(0x13, 20, 30, {16: b"\x01\x01"})))
+        self.assertEqual(out[0]["direction"], "In")
+
+    def test_two_directions_are_not_enough(self):
+        dec = ff.FlapDecoder({}, {}, log=lambda *_: None)
+        dec.handle(frame(1, msg(0x0B, 0, 67, {})))
+        dec.handle(frame(2, msg(0x13, 7, 30, {16: b"\x00\x00"})))
+        out = dec.handle(frame(3, msg(0x13, 8, 30, {16: b"\x02\x02"})))
+        self.assertNotIn("direction", out[0])
+
     def test_repeated_frame_is_ignored(self):
         dec = ff.FlapDecoder({}, {}, log=lambda *_: None)
         f = frame(1, msg(0x0B, 0, 67, {}))
