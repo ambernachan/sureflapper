@@ -437,11 +437,13 @@ static void hub_log_str(const char *ev, const char *t);
 //   6: rx window mode (0=always-on, 1=sleep, 2=timed 5.56 s sync window)
 //   7: wifi power-save override
 //   8: reserved
-//   9: command TX delay after 0x09 in ms (0 => default 15 ms)
+//   9: when to send a queued command: 0 after the flap's 0x0a, 1 instead of 0x09, 2 right after 0x09
 //  10: disable MAC ACK request on outbound command TX
 //  11: delay before every 802.15.4 reply, in 0.5 ms units (ESP32-C6: 8 = 4 ms)
-// ESP32-C6: kb[6] defaults to 0 (always-on RX); pairing was tested that way.
-static volatile int kb[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, HUB_REPLY_DELAY_HALF_MS };
+// ESP32-C6: kb[6] = 2 (timed RX windows around the flap's check-ins). With
+// always-on RX (0) Wi-Fi barely receives: most bridge commands were lost.
+// kb[7] = 2: no Wi-Fi power save; more bridge commands arrive (14/20 vs 10/20).
+static volatile int kb[12] = { 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, HUB_REPLY_DELAY_HALF_MS };
 static volatile bool dev_online;
 static volatile int radio_cmd; // 1 = sleep, 2 = wake
 static volatile int64_t last_beacon_us;
@@ -449,6 +451,7 @@ static volatile int64_t hold_awake_until_us;
 static volatile int wake_err, sleep_err, wakes, kbps_applied = -1;
 
 static volatile uint32_t tx_ok, tx_acked, tx_fail, tx_err;
+static volatile bool tx_busy;
 static volatile int8_t last_rssi;
 static uint8_t hub_seq, hub_txseq, dev_ctr;
 static int stat_sock = -1;
@@ -469,6 +472,7 @@ static int cmd_len = 0;
 static int cmd_retries = 0;
 static bool cmd_auto_seq = false;
 static bool cmd_waiting_ack = false;
+static bool cmd_armed = false;   // 0x09 sent; send the command when the flap answers 0x0a
 
 static void log_scan(void)
 {
@@ -502,6 +506,7 @@ void IRAM_ATTR esp_ieee802154_receive_done(uint8_t *frame, esp_ieee802154_frame_
 void IRAM_ATTR esp_ieee802154_transmit_done(const uint8_t *frame, const uint8_t *ack, esp_ieee802154_frame_info_t *ack_info)
 {
     tx_ok++;
+    tx_busy = false;
     if (ack) {
         tx_acked++;
         esp_ieee802154_receive_handle_done((uint8_t *)ack);
@@ -511,6 +516,7 @@ void IRAM_ATTR esp_ieee802154_transmit_done(const uint8_t *frame, const uint8_t 
 void IRAM_ATTR esp_ieee802154_transmit_failed(const uint8_t *frame, esp_ieee802154_tx_error_t error)
 {
     tx_fail++;
+    tx_busy = false;
     tx_err = error;
 }
 
@@ -545,7 +551,9 @@ static void radio_task(void *a)
         radio_cmd = 0;
         if (kb[7] != kbps_applied) {
             kbps_applied = kb[7];
-            esp_wifi_set_ps(kb[7] ? WIFI_PS_MIN_MODEM : (use5g ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM));
+            // kb[7]: 0 = default, 1 = modem sleep, 2 = no power save (Wi-Fi always listening)
+            esp_wifi_set_ps(kb[7] == 2 ? WIFI_PS_NONE : kb[7] ? WIFI_PS_MIN_MODEM
+                                       : (use5g ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM));
         }
         if (!r154_started) continue;
         if (kb[6] == 1) {
@@ -610,7 +618,7 @@ static void start_154(void)
     ESP_ERROR_CHECK(esp_ieee802154_set_rx_when_idle(true));
     esp_ieee802154_set_txpower(HUB_154_TXPOWER_DBM);
     xTaskCreate(hop_task, "hop", 4096, NULL, 5, NULL);
-    if (!use5g) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (!use5g && kb[7] != 2) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
     ESP_LOGW(TAG, "802.15.4 started on ch %u PAN 0x%04x", cur_ch, HUB_PAN);
 }
@@ -784,7 +792,11 @@ static int parse_hex_bytes(const char *s, uint8_t *out, int max_n)
 static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl, int n)
 {
     if (kb[5]) return;
+    // A frame handed to the radio while the previous one is still being sent
+    // is dropped silently; wait (max ~10 ms) for the previous TX to finish.
+    for (int w = 0; w < 100 && tx_busy; w++) esp_rom_delay_us(100);
     if (kb[11] > 0) esp_rom_delay_us((uint32_t)(kb[11] > 100 ? 100 : kb[11]) * 500);
+    tx_busy = true;
     static uint8_t txb[4][128];
     static unsigned txi;
     uint8_t *f = txb[txi++ & 3];
@@ -805,6 +817,25 @@ static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl
     crumb[0] = 20;
     esp_ieee802154_transmit(f, false);
     crumb[0] = 21;
+}
+
+// Transmit the queued command (cmd_buf) to the flap now; hub_tx adds the reply delay.
+static void send_cmd_now(const uint8_t *dst)
+{
+    uint8_t txpkt[64];
+    int txlen = 0;
+    bool auto_seq = false;
+    taskENTER_CRITICAL(&cmd_mux);
+    if (cmd_len > 0) {
+        txlen = cmd_len;
+        memcpy(txpkt, cmd_buf, txlen);
+        auto_seq = cmd_auto_seq;
+    }
+    taskEXIT_CRITICAL(&cmd_mux);
+    if (txlen <= 0) return;
+    if (auto_seq && txlen >= 2) txpkt[1] = hub_txseq++;
+    hub_tx(1, kb[10] == 0, dst, txpkt, txlen);
+    hub_log("txcmd ", txpkt, txlen);
 }
 
 static void hub_handle(const rxf_t *r)
@@ -853,33 +884,36 @@ static void hub_handle(const rxf_t *r)
     } else if (p[0] == 0x08 && n > 2) { // 5.56 s Periodic Online Beacon
         last_beacon_us = esp_timer_get_time();
         dev_online = true;
-        uint8_t txpkt[64];
+        // Answer with this check-in's counter. Using the previous 0x0a's value
+        // made every reply one behind, and the flap answered each with a resync.
+        if (kb[2] == 0) dev_ctr = p[1];
         int txlen = 0;
-        bool auto_seq = false;
         taskENTER_CRITICAL(&cmd_mux);
         if (cmd_retries > 0 && cmd_len > 0) {
             txlen = cmd_len;
-            memcpy(txpkt, cmd_buf, txlen);
-            auto_seq = cmd_auto_seq;
             cmd_retries--;
             cmd_waiting_ack = true;
         }
         taskEXIT_CRITICAL(&cmd_mux);
 
         if (txlen > 0) {
-            // Tell flap to stay awake (0x09), wait inside its ~200 ms RX window, then transmit
-            out[0] = 0x09;
-            out[1] = hub_txseq++;
-            out[2] = dev_ctr;
-            hub_tx(1, false, src, out, 3);
-            hold_awake_until_us = esp_timer_get_time() + 1800000;
+            // When to send a queued command (kb[9], diagnostic while the
+            // flap's expected timing is unknown):
+            //   0: send 0x09 (stay awake), then the command as the reply to the flap's 0x0a
+            //   1: send the command instead of 0x09, as the reply to this check-in
+            //   2: send 0x09, then the command right after it
             hub_log("online ", p, n);
-            int delay_ms = kb[9] > 0 ? kb[9] : 15;
-            if (delay_ms > 150) delay_ms = 150;
-            vTaskDelay(pdMS_TO_TICKS(delay_ms));
-            if (auto_seq && txlen >= 2) txpkt[1] = hub_txseq++;
-            hub_tx(1, kb[10] == 0, src, txpkt, txlen);
-            hub_log("txcmd ", txpkt, txlen);
+            hold_awake_until_us = esp_timer_get_time() + 1800000;
+            if (kb[9] == 1) {
+                send_cmd_now(src);
+            } else {
+                out[0] = 0x09;
+                out[1] = hub_txseq++;
+                out[2] = dev_ctr;
+                hub_tx(1, false, src, out, 3);
+                if (kb[9] == 2) send_cmd_now(src);
+                else cmd_armed = true;
+            }
         } else {
             out[0] = kb[0] == 1 ? 0x0a : kb[0] == 2 ? 0x09 : ((p[2] & 1) ? 0x09 : 0x0a);
             out[1] = hub_txseq++;
@@ -914,7 +948,13 @@ static void hub_handle(const rxf_t *r)
         hub_log(was_waiting ? "txcmd-ack " : "ack ", p, n);
     } else if (p[0] == 0x0a && n > 1) {
         dev_ctr = p[1];
-        hub_log("resync ", p, n);
+        bool armed;
+        taskENTER_CRITICAL(&cmd_mux);
+        armed = cmd_armed;
+        cmd_armed = false;
+        taskEXIT_CRITICAL(&cmd_mux);
+        if (armed) send_cmd_now(src);
+        else hub_log("resync ", p, n);
     } else {
         hub_log("unknown ", p, n);
     }
