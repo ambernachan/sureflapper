@@ -14,7 +14,7 @@ RUN set -eux; \
     else \
       pip install --no-cache-dir paho-mqtt==2.1.0 esptool==4.8.1; \
     fi
-COPY sureflap_bridge.py flapctl.py ./
+COPY sureflap_bridge.py flapctl.py flapframes.py ./
 # Optional pre-built ESP32-C5 firmware (populated automatically by CI or local builder)
 COPY firmware/ /app/firmware/
 RUN chmod +x sureflap_bridge.py flapctl.py

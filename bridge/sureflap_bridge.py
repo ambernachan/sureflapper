@@ -36,6 +36,8 @@ import unicodedata
 import urllib.request
 from typing import Dict, Optional
 
+from flapframes import FlapDecoder, describe as describe_flap_msg
+
 try:
     import paho.mqtt.client as mqtt
 except ImportError:
@@ -88,6 +90,9 @@ class SureFlapBridge:
 
         self._state_lock = threading.RLock()
         self.state = self._load_state()
+        # Decoder for flaps that send multi-message frames (pethublocal layout).
+        # Optional "pets_by_chip": {"528000000000001": "Cat"} names decoded chips.
+        self.flapdec = FlapDecoder(self.state, cfg.get("pets_by_chip", {}), log=self.log)
         if not self.esp_ip and self.state.get("esp32_ip"):
             self.esp_ip = self.state["esp32_ip"]
         self.sessions: Dict[str, Dict[int, int]] = {
@@ -726,6 +731,11 @@ class SureFlapBridge:
         b = bytes.fromhex(m.group(1))
         if len(b) < 12 or b[0] != 0x01:
             return
+        flap_msgs = self.flapdec.handle(b)
+        for fm in flap_msgs:
+            self.log("FLAP " + describe_flap_msg(fm))
+        if flap_msgs:
+            self._save_state()
         t = time.strftime("%H:%M:%S")
         hdr = b[2:4].hex()
         k = self._learn_key(hdr, b, t)
