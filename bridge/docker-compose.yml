@@ -15,7 +15,7 @@ services:
       - SUREFLAP_CONFIG=/data/config.json
       - STATE_FILE=/data/state.json
       - OTA_DIR=/data/ota
-      - OTA_ENABLED=true
+      - OTA_ENABLED=false
       # Optional: configure purely via env vars (no config.json required; ESP32_IP is auto-discovered):
       # - ESP32_IP=192.168.1.50
       # - MQTT_HOST=127.0.0.1
