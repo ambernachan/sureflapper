@@ -1,134 +1,164 @@
-# Unsure Hub — local ESP32-C5 hub for SureFlap Cat Flap Connect
+# sureflapper — local ESP32-C6 hub for the SureFlap Cat Flap Connect
 
-A **$7, 100% local replacement for the SureFlap / Sure Petcare Connect Hub** built on an **ESP32-C5** (dual-band 5 GHz Wi-Fi + IEEE 802.15.4) and a lightweight Docker/Python bridge for **Home Assistant** (MQTT Auto-Discovery or REST).
+A self-hosted, cloud-free replacement for the SureFlap / Sure Petcare **Connect Hub**, built on an
+**ESP32-C6** (2.4 GHz Wi-Fi + IEEE 802.15.4 on a single radio) with a lightweight Python bridge.
+It talks directly to a **SureFlap Microchip Cat Flap Connect** over 802.15.4 / MiWi — no cloud
+account, no Sure Petcare hub, and no subscription.
 
-No cloud account, no official SureFlap Hub, no TLS hacks, and no subscriptions — just direct 802.15.4 / MiWi communication between your ESP32-C5 and your SureFlap Microchip Cat Flap Connect (Pet Door Connect untested).
-
-```
-┌──────────────────────┐   802.15.4 Ch 15 (PAN 0x3421)   ┌────────────────────┐   UDP (5 GHz Wi-Fi)   ┌──────────────────────┐   MQTT Discovery   ┌────────────────┐
-│ SureFlap Pet Door /  │ ◄─────────────────────────────► │   ESP32-C5 Board   │ ◄───────────────────► │  sureflap_bridge.py  │ ◄────────────────► │ Home Assistant │
-│ Cat Flap Connect     │   5.56s sync + 0x09 cmd window  │  (ESP-IDF v5.5+)   │  17754/17755/17756    │  (Docker / Python)   │   (or REST API)    │  Dashboard     │
-└──────────────────────┘                                 └────────────────────┘                       └──────────────────────┘                    └────────────────┘
-```
-
-## Features
-
-* **Full two-way local control:** Set lock mode (**Unlocked**, **Keep In**, **Keep Out**, **Locked**, **Curfew**) directly from Home Assistant or the CLI.
-* **Native Home Assistant MQTT Auto-Discovery:** Point the Docker container at your MQTT broker — zero HA tokens or YAML helpers needed. Automatically creates a **SureFlap Cat Flap** device with per-pet sensors, battery, curfew, lock-mode `select`, and 1-tap manual in/out Flip buttons (REST API fallback also supported).
-* **Onboard curfew programming + clock sync:** Write curfew lock/unlock times directly to the flap's registers (`519–523`) so the flap enforces curfew autonomously even if Wi-Fi or Home Assistant goes down, while still allowing instant HA overrides on top.
-* **Real-time pet tracking & telemetry:** Per-pet inside/outside state (including optional `toggle_on_in` mode for Pet Door Connect units that send `0x61` for both entries and normal-speed exits), `0x40` peek (`looked in`) decoding, last event, battery voltage/percentage, flap clock, and curfew state.
-* **5 GHz Wi-Fi + 2.4 GHz 802.15.4:** Uses the ESP32-C5's 5 GHz Wi-Fi radio so Wi-Fi traffic never contends with the 2.4 GHz 802.15.4 radio (with automatic fallback to 2.4 GHz + timed 5.56 s RX windows).
-* **Auto-learning session keystream:** Automatically recovers the flap's per-session XOR keystream on pair/re-pair and syncs it to the ESP32 via UDP.
-* **Multi-arch Docker + Built-in HTTP OTA + Wireshark ZEP v2 stream:** Runs on `linux/amd64`, `linux/arm64`, and `linux/arm/v7`, updates ESP32 firmware wirelessly over HTTP, and streams live 802.15.4 frames to Wireshark on `udp.port == 17754`.
+> ### This is not "Unsure Hub"
+> sureflapper began as a port of [**simondo/unsure-hub**](https://github.com/simondo/unsure-hub) —
+> an ESP32-**C5** hub built and tested against *register-based* Cat Flaps — and has since diverged.
+> It targets the **ESP32-C6** and the **newer, message-protocol firmware** (the pethublocal "`0x11`"
+> layout) found in current Cat Flap Connect units, which **does not accept the register commands
+> Unsure Hub relies on**. The original design and a large part of the protocol groundwork are the
+> work of that project and of [**PetHubLocal**](https://github.com/plambrechtsen/pethublocal); this
+> repository is an independent fork, not their project. See [Credits](#credits--license).
 
 ---
 
-## Hardware Required & Compatibility
+## Project status (honest)
 
-* Any **ESP32-C5** dev board with 4 MB+ flash (e.g., ESP32-C5-DevKitC-1, ~$7) — chosen because it combines **5 GHz Wi-Fi** and **IEEE 802.15.4** on a single chip. **Tested on:** DFRobot **FireBeetle 2 ESP32-C5** (DFR1222).
-* **Tested on:** **SureFlap Microchip Cat Flap Connect** (register-based firmware; leave the physical rotary dial in **Position 1 / Unlocked** so the motorized lock pins respond to wireless commands).
-* **Untested (may require register/direction adjustments):** SureFlap Microchip Pet Door Connect (DualScan), Microchip Pet Feeder Connect, and Felaqua Connect.
-* A host (Mac, Linux box, Raspberry Pi, or Docker host) on the same LAN to run `bridge/sureflap_bridge.py`.
+This hub is a work in progress. What it can and cannot do **on the newer, message-protocol flap**:
+
+| Capability | Status |
+|---|---|
+| Pair with the flap (no Sure Petcare hub needed) | ✅ Works — needs a 4 ms reply delay on the C6 |
+| Read pet movements (which pet, chip, direction, in/out) | ✅ Works — decoded live |
+| Reliable command delivery to the flap | ✅ Works over the wired UART link (Wi-Fi off) |
+| Battery / lock-state readback | ⚠️ Partial / not decoded |
+| **Lock modes, set-time, curfew** | ❌ **Not yet — see below** |
+
+### Why lock control doesn't work yet (on this firmware generation)
+
+The newer Cat Flap Connect only acts on **`0x11` message-protocol** commands — it *receives* the
+register writes that Unsure Hub uses (they're MAC-acked) but **ignores** them. We confirmed this
+directly: a register `SetTime` is delivered and the flap's clock never changes, while an `0x11`
+"Get" command is acknowledged every time.
+
+Building a valid `0x11` **lock** command needs four bytes of the flap's **per-session XOR keystream**
+(frame positions 19–22, where the lock-state byte sits). The flap never transmits a predictable
+value at those positions, so they **cannot be learned** from captured traffic — they can only be
+**generated** from the hub's pairing secret, which lives in SureFlap's proprietary (Microchip PIC)
+hub firmware. Extracting that derivation is an open reverse-engineering problem shared with the wider
+community. Everything up to it — pairing, reading movements, and delivering commands the flap
+acknowledges — works today.
+
+> On **older, register-based** Cat Flap / Pet Door firmware (what Unsure Hub was built for), the
+> inherited register lock / curfew / clock features still apply. This fork is focused on the newer
+> flap, where that path is a dead end.
+
+---
+
+## Hardware
+
+* An **ESP32-C6** dev board with 4 MB+ flash (e.g. ESP32-C6-DevKitC-1). The C6 has a single 2.4 GHz
+  radio shared between Wi-Fi and 802.15.4 — see [Wired link](#the-wired-link-recommended) below.
+* A **SureFlap Microchip Cat Flap Connect** (iDSCF). Pet Door Connect, feeders and Felaqua are
+  untested and would likely need protocol work.
+* A host on the same LAN, or just a USB cable, to run `bridge/sureflap_bridge.py` (Python 3.9+,
+  stdlib only; `pyserial` for the wired link).
 
 > [!WARNING]
-> **Pet Safety & Disclaimer:** This is an independent, reverse-engineered open-source project and is **not affiliated with, endorsed by, or connected to Sure Petcare / SureFlap** (all product names and trademarks belong to their respective owners). Software bugs, RF interference, or power loss could cause a flap to lock a pet inside or outside unexpectedly. Always verify lock behavior thoroughly before relying on it, keep the flap's onboard curfew configured as a fallback, and never rely on this project as the sole safeguard for your pet's welfare.
+> **Pet safety & disclaimer:** this is an independent, reverse-engineered, incomplete open-source
+> project, **not affiliated with, endorsed by, or connected to Sure Petcare / SureFlap** (all
+> product names and trademarks belong to their owners). Bugs, RF interference or power loss could
+> cause a flap to lock a pet in or out unexpectedly. Never rely on this project as the sole
+> safeguard for a pet, and keep the flap's own onboard controls as the real fallback.
 
 ---
 
-## Quick Start (Zero Compiling — 2 Minutes)
+## The wired link (recommended)
 
-### 1. Start the Bridge Container (includes 1-Click Web Flasher + Pre-Built Firmware)
+Because the C6 shares one antenna between Wi-Fi and 802.15.4, running both at once makes the hub miss
+roughly two of every three check-ins and drop commands. The firmware therefore supports an
+always-on **wired UART link**:
+
+* `flapctl.py link uart` switches the hub to wired mode (it reboots with **Wi-Fi off**, so the
+  802.15.4 radio has the antenna to itself and catches every check-in). `link wifi` switches back.
+* Run the bridge against the serial port: `python sureflap_bridge.py -c data/config.json --serial COM11`
+  (or set `"serial_port"` in the config). The hub emits `S <status>` / `Z <frame hex>` lines and
+  reads one command per line; the same also works over the native USB console.
+
+With the wired link, every flap check-in is received and commands reach the flap on the first try.
+Full details — including the CP2102N driver setup — are in [`ESP32-C6.md`](ESP32-C6.md).
+
+---
+
+## Quick start
+
+### 1. Build and flash the firmware
+
+```bash
+cd firmware
+idf.py set-target esp32c6
+idf.py -p <PORT> build flash monitor      # ESP-IDF v5.5+
+```
+
+On first boot the hub opens a `SureFlap-Hub-Setup` Wi-Fi AP at `http://192.168.4.1/` to enter your
+2.4 GHz SSID/password and the bridge host IP (saved in NVS, kept across OTA). If you plan to use the
+wired link you can skip the Wi-Fi setup and switch to `link uart` once the bridge is running.
+
+### 2. Run the bridge
 
 ```bash
 cd bridge
-docker compose up -d
+python sureflap_bridge.py -c data/config.json          # over Wi-Fi (UDP)
+python sureflap_bridge.py -c data/config.json --serial COM11   # over the wired link
 ```
 
-Configure either via `data/config.json` (see [`bridge/config.example.json`](bridge/config.example.json)) or pure environment variables in [`bridge/docker-compose.yml`](bridge/docker-compose.yml) (`ESP32_IP`, `MQTT_HOST`, `PETS`).
+See [`bridge/config.example.json`](bridge/config.example.json). A Docker setup and an HTTP OTA/web
+flasher are also included (`bridge/docker-compose.yml`), inherited from upstream.
 
-With **MQTT Auto-Discovery** enabled, Home Assistant automatically discovers the **SureFlap Cat Flap** device (pet sensors, battery, curfew, lock mode selector, and 1-tap Flip buttons) — **no HA token or YAML needed**.
+### 3. Pair the flap
 
-### 2. Flash the ESP32-C5 (1-Click Browser Flasher or `esptool`)
+1. Wait until the status LED blinks green and the bridge logs check-ins.
+2. Press the flap's pairing button. A flap that already has a session keeps it across hub reboots
+   and reflashes; to force a fresh pair, pull its batteries for ~10 s first (this also resets the
+   flap's clock and curfew).
+3. The bridge shows `beaconreq` → `assoc` → `start` → periodic `online` check-ins.
 
-1. Open **`http://<your-server>:8000/`** in Chrome or Edge (use `http://localhost:8000` or HTTPS for Web Serial, or use the `esptool.py` Docker command shown on the page).
-2. Plug any **$7 ESP32-C5** dev board into USB and click **Install SureFlap Hub**.
-3. On first boot, connect your phone/laptop to the open Wi-Fi network **`SureFlap-Hub-Setup`** and open **`http://192.168.4.1/`**.
-4. Enter your **Wi-Fi SSID/password** (5 GHz recommended) and your **Docker bridge server IP**, then click **Save & Reboot**. Settings are saved in NVS flash and survive wireless OTA updates.
+### 4. Read movements
 
-> **Building from source (optional):** Run `docker compose --profile build run --rm firmware-builder` (uses `espressif/idf:v5.5.6`, no local ESP-IDF install required) or compile directly with `idf.py set-target esp32c5 && idf.py build` inside `firmware/`.
+Movements are decoded live by [`bridge/flapframes.py`](bridge/flapframes.py) (pethublocal-layout
+decoder) and shown as `EVENT: <pet> <direction>`; `flapctl.py status` prints a summary. Map chips
+to pet names locally in `config.json` (`pets_by_chip`) — chip numbers are kept out of the repo.
 
-### 3. Pair the Cat Flap
+---
 
-1. Make sure the ESP32-C5 is powered on and reporting `802.15.4 started on ch 15 PAN 0x3421`.
-2. Press the pairing/cog button on your SureFlap flap (or power-cycle its batteries if it isn't paired to another hub).
-3. In the bridge log you'll see `beaconreq` → `assoc` → `start` → periodic `online` check-ins every 5.56 seconds.
-4. Once the flap sends movement + register frames across two consecutive hours (e.g. via the hourly battery/clock heartbeat), the bridge cross-checks the learned session keystream against the host clock (to prevent a timezone or clock-drift mismatch from flipping lock modes) and automatically sends `setkey` to the ESP32.
-5. After pairing, run `./bridge/flapctl.py synctime` once to keep the flap's internal clock aligned with your host.
-
-### 4. Add Home Assistant Automations & Dashboard (`homeassistant/`)
-
-With MQTT Auto-Discovery enabled, all entities (`sensor.catflap_*`, `select.catflap_lock_mode`, `button.catflap_flip_*`) are created automatically — no manual `input_select` or helper YAML is required.
-
-1. *(Optional)* Copy [`homeassistant/packages/sureflap_local.yaml`](homeassistant/packages/sureflap_local.yaml) into your Home Assistant `packages/` directory (or merge its `automation` block into `configuration.yaml`) to add the evening curfew safety-net and low-battery notification automations.
-2. Add the tiles from [`homeassistant/dashboard-card.yaml`](homeassistant/dashboard-card.yaml) to your dashboard.
-
-### 5. Control & Program Curfew via CLI (`bridge/flapctl.py`)
+## CLI (`bridge/flapctl.py`)
 
 ```bash
-# Switch lock mode (unlocked | keepin | keepout | locked | curfew)
-./bridge/flapctl.py lock keepin
-./bridge/flapctl.py lock curfew
-
-# Program the flap's onboard curfew (e.g. 18:30 locked in -> 06:00 exit allowed) and enable Curfew mode
-./bridge/flapctl.py curfew 18:30 06:00 --enable
-
-# Sync the flap's internal clock to local host time
-./bridge/flapctl.py synctime
+./flapctl.py status                 # flap, pets and decoder status
+./flapctl.py link uart|wifi         # switch the hub link (it reboots)
+./flapctl.py wifi "<ssid>" "<pw>"   # change the hub's 2.4 GHz network
 ```
 
----
-
-## Recommended Curfew Setup: Onboard Fallback + HA Control
-
-1. Program your normal daily schedule onto the flap itself (`./bridge/flapctl.py curfew 18:30 06:00 --enable`).
-2. Leave the flap in **Curfew** mode — it will lock and unlock autonomously even if your network or Home Assistant is offline.
-3. Use `select.catflap_lock_mode` in Home Assistant whenever you want an ad-hoc override (`Keep In` before a vet trip, `Unlocked` to let a pet out briefly).
-4. Enable the safety-net automation in [`homeassistant/packages/sureflap_local.yaml`](homeassistant/packages/sureflap_local.yaml) so an accidental manual `Unlocked` automatically reverts to `Curfew` at curfew start.
+> The `lock`, `curfew`, `synctime` and `writereg` subcommands use the **register protocol** inherited
+> from Unsure Hub. On the newer message-protocol flap these are **delivered but ignored** (see
+> [status](#project-status-honest)); they are only effective on older register-based firmware.
 
 ---
 
-## Troubleshooting
+## Tools
 
-* **Web Flasher button won't open USB / "Web Serial not supported":** Browsers only allow Web Serial over `http://localhost:8000` or HTTPS. On a plain HTTP LAN URL (`http://<server-ip>:8000`), flash directly through the container instead:
-  ```bash
-  docker exec -it sureflap-bridge esptool.py --chip esp32c5 write_flash 0x0 /app/firmware/sureflap_hub_merged.bin
-  ```
-* **Mistyped Wi-Fi password or can't reach the ESP32:** After 3 failed Wi-Fi boot cycles (2× 5 GHz + 1× 2.4 GHz, ~6 minutes), the ESP32 automatically re-opens the `SureFlap-Hub-Setup` AP for 5 minutes so you can fix credentials from a phone without USB.
-* **Flap won't pair:** Make sure the official SureFlap Hub is unplugged, the ESP32 logs `802.15.4 started on ch 15 PAN 0x3421`, and press the flap's cog/pairing button (or remove and re-insert its batteries).
-* **Lock commands fail with `"session key not verified yet"` or logs say `"Holding setkey"`:** By design, the bridge waits to confirm the flap's clock across an even and odd hour (at most 1 hour via the hourly battery/clock frame) before enabling writes, so a wrong timezone or drifted clock can never flip a lock mode. Verify `TZ` in `docker-compose.yml` matches your flap's local time, and run `./bridge/flapctl.py synctime` once verified.
-* **Lock commands confirm in HA, but the physical pins don't move:** Make sure the flap's physical rotary dial is in **Position 1 (Unlocked)** — other dial positions override wireless lock commands. Also check battery voltage (below `4.9 V` the motor can stall).
-* **Entries work, but exits are never detected:** Some Connect units emit `0x61` for both entries and normal-speed exits (`0x40` for peeks, `reg 621` only for fast unchipped exits). Enable `TOGGLE_ON_IN=true` (or `"toggle_on_in": true`) so `0x61` toggles `inside ↔ outside` while unlocked and forces `in` during Curfew / Keep In / Locked. Use the auto-discovered `button.catflap_flip_<pet>` buttons for 1-tap manual corrections.
-* **Duplicate `_2` sensors in Home Assistant:** Usually caused by an old REST script and the MQTT bridge running together at HA startup. Stop the legacy script, remove the stale entities in HA (**Settings → Devices & services → Entities**), and restart the bridge container.
-* **Curfew or clock stopped working after changing batteries:** Removing the 4× C-cell batteries resets the flap's internal clock and onboard curfew schedule. Re-sync with `./bridge/flapctl.py synctime` and `./bridge/flapctl.py curfew 18:30 06:00 --enable`.
+* [`tools/c6-sniffer/`](tools/c6-sniffer) — a second ESP32-C6 as a passive channel-15 sniffer, for
+  capturing both sides of the link to a pcap.
 
 ---
 
-## Returning to the Official SureFlap Hub
+## Protocol documentation
 
-Your flap's learned pet microchips are stored inside the flap itself, so switching back takes under a minute:
-
-1. Unplug or power off the ESP32-C5 (and stop the Docker bridge).
-2. Plug in your official SureFlap Hub and wait for its ears to turn solid green.
-3. Press the pairing/cog button on the flap (or pull and re-insert its batteries) so it re-associates with the official hub.
+* [`ESP32-C6.md`](ESP32-C6.md) — the C6 port: the pairing fix, the wired link, the message-protocol
+  decoder, the command channel, and the known issues / open problems.
+* [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — the upstream register-protocol handshake, keystream
+  auto-learning math, and register map (applies to register-based firmware).
 
 ---
-
-## Protocol Documentation & Diagnostic Commands
-
-See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the full IEEE 802.15.4 / MiWi handshake, XOR keystream auto-learning math, universal checksum invariant (`XOR(plain[4..L-1]) == 0x2C`), and register map.
-
-For protocol debugging, the ESP32-C5 firmware also exposes advanced UDP control commands on port `17755`: `kb <idx> <val>` (radio/reply tuning knobs `kb[0..10]`), `lock <ch>` / `hop [dwell_ms]` (IEEE 802.15.4 channel lock/scan), and `txraw <hex> [retries]` (send raw MiWi payload on the next 0x09 window).
 
 ## Credits & License
 
-Protocol register definitions build upon the reverse-engineering work of the [PetHubLocal](https://github.com/plambrechtsen/pethublocal) community. Released under the [MIT License](LICENSE).
+sureflapper is an independent fork of [**simondo/unsure-hub**](https://github.com/simondo/unsure-hub)
+(the original ESP32-C5 hub and much of the firmware and bridge design) and builds on the protocol
+reverse-engineering of [**PetHubLocal**](https://github.com/plambrechtsen/pethublocal). All SureFlap /
+Sure Petcare product names and trademarks belong to their respective owners; this project is not
+affiliated with or endorsed by them. Released under the [MIT License](LICENSE).
