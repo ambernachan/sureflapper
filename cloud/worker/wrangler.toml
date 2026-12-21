@@ -1,0 +1,24 @@
+# Cloudflare Worker config for the cat-flap backend + viewer page.
+#
+# Deploy-time steps (done with your scoped API token):
+#   wrangler d1 create catflap            -> paste the printed database_id below
+#   wrangler d1 execute catflap --remote --file ../schema.sql
+#   wrangler secret put INGEST_SECRET     -> the value in cloud/.secrets/ingest-token.txt
+#   wrangler deploy
+# Cloudflare Access (your login) is then put in front of the deployed hostname,
+# with a BYPASS policy for the /ingest path so the C6 can post with its token.
+
+name = "sureflap-catflap"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# Static viewer page: served for every path the Worker doesn't handle (i.e. "/").
+assets = { directory = "../page" }
+
+# account_id may be set here or supplied via the CLOUDFLARE_ACCOUNT_ID env var at deploy.
+# account_id = "REPLACE_WITH_ACCOUNT_ID"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "catflap"
+database_id = "REPLACE_AFTER_D1_CREATE"

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cat Flap</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --card:#1a1d24; --line:#2a2e37; --fg:#e8eaed; --mut:#9aa0aa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { padding:18px 20px; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  #updated { color:var(--mut); font-size:12px; }
+  .devbar { max-width:760px; margin:12px auto 0; padding:0 20px; font-size:13px; color:var(--mut); }
+  .devbar .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; vertical-align:middle; }
+  .dot.ok { background:#37b24d; } .dot.bad { background:#f03e3e; }
+  .devbar .warn { color:#ffa94d; } .devbar .good { color:#69db7c; }
+  main { padding:20px; max-width:760px; margin:0 auto; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:24px 0 10px; }
+  .status { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; }
+  .pet { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .pet .avatar { width:100%; aspect-ratio:1; object-fit:cover; border-radius:8px; margin-bottom:10px; display:block; }
+  @media (max-width: 520px) {             /* phones: pets side by side */
+    main { padding:14px; }
+    .status { grid-template-columns:1fr 1fr; gap:10px; }
+    .pet { padding:10px; }
+    .pet .name { font-size:15px; }
+  }
+  .mini { width:24px; height:24px; border-radius:50%; object-fit:cover; vertical-align:middle; margin-right:8px; }
+  .pill.look { background:rgba(154,160,170,.15); color:var(--mut); }
+  .pet .name { font-weight:600; font-size:16px; }
+  .badge { display:inline-block; margin-top:6px; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600; }
+  .badge.in { background:rgba(55,178,77,.18); color:#69db7c; }
+  .badge.out { background:rgba(240,140,0,.18); color:#ffa94d; }
+  .badge.unknown { background:rgba(154,160,170,.15); color:var(--mut); }
+  .pet .since { color:var(--mut); font-size:12px; margin-top:6px; }
+  table { width:100%; border-collapse:collapse; }
+  td, th { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); font-size:14px; }
+  th { color:var(--mut); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  td.dir { color:var(--mut); }
+  .pill { padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+  .pill.in { background:rgba(55,178,77,.18); color:#69db7c; }
+  .pill.out { background:rgba(240,140,0,.18); color:#ffa94d; }
+  .empty, .err { color:var(--mut); padding:16px 0; }
+  .err { color:#ff6b6b; }
+  footer { color:var(--mut); font-size:12px; text-align:center; padding:24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🐾 Cat Flap</h1>
+  <span id="updated">loading…</span>
+</header>
+<div id="devbar" class="devbar">checking hub…</div>
+<main>
+  <h2>Now</h2>
+  <div id="status" class="status"><div class="empty">loading…</div></div>
+  <h2>History</h2>
+  <div id="history"><div class="empty">loading…</div></div>
+</main>
+<footer>sureflapper · local ESP32-C6 hub</footer>
+
+<script>
+// Exact clock time to the second; the date is added when it isn't today.
+const fmt = (unix) => {
+  if (!unix) return "";
+  const d = new Date(unix * 1000);
+  const time = d.toLocaleTimeString(undefined, { hour:"2-digit", minute:"2-digit", second:"2-digit" });
+  if (d.toDateString() === new Date().toDateString()) return time;
+  return d.toLocaleDateString(undefined, { day:"numeric", month:"short" }) + ", " + time;
+};
+// Exact elapsed time, always to the second: "1m 5s ago", "2h 3m 9s ago", "1d 4h 2m 7s ago".
+const ago = (unix) => {
+  if (!unix) return "";
+  let s = Math.max(0, Math.floor(Date.now() / 1000 - unix));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  s %= 60;
+  const parts = d ? [d + "d", h + "h", m + "m", s + "s"] : h ? [h + "h", m + "m", s + "s"] : m ? [m + "m", s + "s"] : [s + "s"];
+  return parts.join(" ") + " ago";
+};
+
+let lastDevice = null, lastPets = null;
+async function load() {
+  try {
+    const [st, ev] = await Promise.all([
+      fetch("/api/status").then(r => r.json()),
+      fetch("/api/events?limit=200").then(r => r.json()),
+    ]);
+    lastPets = st.pets || [];
+    renderStatus(lastPets);
+    lastDevice = st.device;
+    renderDevice(lastDevice);
+    renderHistory(ev.events || []);
+    document.getElementById("updated").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById("status").innerHTML = '<div class="err">Could not load data.</div>';
+    document.getElementById("history").innerHTML = "";
+  }
+}
+
+function renderDevice(d) {
+  const el = document.getElementById("devbar");
+  if (!d || !d.updated_at) { el.innerHTML = '<span class="dot bad"></span>Hub: no heartbeat yet'; return; }
+  const now = Math.floor(Date.now() / 1000);
+  const hbAge = now - d.updated_at;
+  const wifi = d.ssid ? ' · on "' + d.ssid + '"' + (d.wifi_rssi ? " (" + d.wifi_rssi + " dBm)" : "") : "";
+  if (hbAge >= 360) {
+    el.innerHTML = '<span class="dot bad"></span>Hub offline · last heartbeat ' + fmt(d.updated_at) + ' (' + ago(d.updated_at) + ')';
+    return;
+  }
+  // flap last heard = heartbeat time minus the age it reported; check-ins are ~5s apart
+  let flapHtml;
+  if (d.last_flap_s == null || d.last_flap_s < 0) {
+    flapHtml = '<span class="warn">no check-in yet</span>';
+  } else {
+    const flapAt = d.updated_at - d.last_flap_s;            // when the C6 last heard the flap
+    const frssi = (d.rssi != null && d.rssi !== 0) ? " · " + d.rssi + " dBm" : "";
+    const stale = now - flapAt > 30;                         // check-ins are ~5 s apart
+    flapHtml = '<span class="' + (stale ? "warn" : "good") + '">' + (stale ? "⚠ " : "") +
+      'last check-in ' + fmt(flapAt) + ' (' + ago(flapAt) + ')' + frssi + '</span>';
+  }
+  const seenM = d.diag ? String(d.diag).match(/seen=(\d+)/) : null;
+  const checkins = seenM ? ' · <span class="' + (+seenM[1] > 0 ? "good" : "warn") + '">' + seenM[1] + ' check-ins/2m</span>' : '';
+  el.innerHTML = '<span class="dot ok"></span>Hub online' + wifi + ' · ' + flapHtml + checkins;
+}
+
+function renderStatus(pets) {
+  const el = document.getElementById("status");
+  if (!pets.length) { el.innerHTML = '<div class="empty">No pets seen yet.</div>'; return; }
+  el.innerHTML = pets.map(p => {
+    const io = (p.inout || "").toLowerCase();
+    return `<div class="pet"><img class="avatar" src="/cats/${encodeURIComponent(p.pet)}.jpg" alt="" onerror="this.remove()">`
+      + `<div class="name">${esc(p.pet)}</div>`
+      + `<span class="badge ${io || "unknown"}">${io === "in" ? "Inside" : io === "out" ? "Outside" : "Unknown"}</span>`
+      + `<div class="since">${p.since ? `since ${fmt(p.since)} · ${ago(p.since)}` : "no crossing seen yet"}</div></div>`;
+  }).join("");
+}
+
+function renderHistory(events) {
+  const el = document.getElementById("history");
+  if (!events.length) { el.innerHTML = '<div class="empty">No events yet.</div>'; return; }
+  const rows = events.map(e => {
+    const io = (e.inout || "").toLowerCase();
+    const look = /^looked/.test(e.direction || "");
+    const pill = io ? `<span class="pill ${io}">${io}</span>` : look ? `<span class="pill look">look</span>` : "";
+    const mini = `<img class="mini" src="/cats/${encodeURIComponent(e.pet)}.jpg" alt="" onerror="this.remove()">`;
+    return `<tr><td>${fmt(e.ts)}</td><td>${mini}${esc(e.pet)}</td>`
+      + `<td class="dir">${esc(e.direction || "")}</td><td>${pill}</td></tr>`;
+  }).join("");
+  el.innerHTML = `<table><thead><tr><th>Time</th><th>Pet</th><th>Direction</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+load();
+setInterval(load, 20000);                                    // re-fetch data
+setInterval(() => {                                          // tick the "ago" times every second
+  if (lastDevice) renderDevice(lastDevice);
+  if (lastPets) renderStatus(lastPets);
+}, 1000);
+</script>
+</body>
+</html>

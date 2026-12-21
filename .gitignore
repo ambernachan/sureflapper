@@ -20,3 +20,15 @@ bridge/__pycache__/
 
 # Local environment files
 .env
+
+# Cloudflare / cloud build
+cloud/**/.dev.vars
+cloud/**/node_modules/
+cloud/**/.wrangler/
+cloud/.secrets/
+
+# Baked firmware config (keystream, pets, cloud creds)
+firmware/main/cloud_cfg.h
+
+# Personal media (pet photos) bundled into the Worker at deploy time
+cloud/private/

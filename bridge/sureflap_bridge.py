@@ -230,13 +230,20 @@ class SureFlapBridge:
             import serial  # pyserial, only needed for the wired link
         except ImportError:
             raise SystemExit("serial_port is set but pyserial is missing: pip install pyserial")
-        ser = serial.Serial()
-        ser.port = self.serial_port
-        ser.baudrate = self.serial_baud
-        ser.timeout = 0.5
+        if "://" in self.serial_port:
+            # A pyserial URL, e.g. socket://host:port to reach a COM port exposed over TCP.
+            ser = serial.serial_for_url(self.serial_port, baudrate=self.serial_baud, timeout=0.5, do_not_open=True)
+        else:
+            ser = serial.Serial()
+            ser.port = self.serial_port
+            ser.baudrate = self.serial_baud
+            ser.timeout = 0.5
         # Keep DTR/RTS released: on the DevKitC they drive EN/BOOT and would reset the hub.
-        ser.dtr = False
-        ser.rts = False
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except (ValueError, OSError):
+            pass  # socket:// URLs do not expose modem-control lines
         ser.open()
         self.ser = ser
         threading.Thread(target=self._serial_reader, daemon=True).start()
