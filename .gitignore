@@ -32,3 +32,6 @@ firmware/main/cloud_cfg.h
 
 # Personal media (pet photos) bundled into the Worker at deploy time
 cloud/private/
+
+# Local ESP-IDF installer config (machine-specific paths)
+eim_config.toml
