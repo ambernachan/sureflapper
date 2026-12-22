@@ -62,6 +62,9 @@
 // ~0.1 ms, so every reply (beacon, association response, ...) is delayed.
 #define HUB_REPLY_DELAY_HALF_MS 8      // 4 ms; runtime knob kb[11]
 #define HUB_154_TXPOWER_DBM     20     // C6 default; pairing also works at 0 dBm
+// Measured online-beacon check-in period on this Cat Flap Connect is ~5.0587 s
+// (10-minute ZEP capture, 21-12-2026); the old 5.56 s prediction missed 2 of 3 windows.
+#define BEACON_PERIOD_US        5058700LL
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -595,7 +598,7 @@ static void radio_task(void *a)
                 synced = true;
                 hit = true;
                 misses = 0;
-                next_on = seen + 5560000 - 250000;
+                next_on = seen + BEACON_PERIOD_US - 250000;
                 off_at = seen + 700000;
             }
             if (hold_awake_until_us > off_at) off_at = hold_awake_until_us;
@@ -606,7 +609,7 @@ static void radio_task(void *a)
                 if (!hit && ++misses >= 2) synced = false;
                 hit = false;
                 if (synced) {
-                    while (next_on <= now) next_on += 5560000;
+                    while (next_on <= now) next_on += BEACON_PERIOD_US;
                 } else {
                     next_on = now + 600000;
                 }
@@ -1133,8 +1136,9 @@ static void ha_post_status(void)
     }
     char json[360];
     snprintf(json, sizeof json,
-             "{\"status\":{\"last_flap_s\":%d,\"rssi\":%d,\"fw\":\"1.0.0\",\"ssid\":\"%s\",\"wifi_rssi\":%d,\"diag\":\"hdr=%04x dec=%u seen=%u\"}}",
-             age, ha_last_rssi, ssid, wrssi, ha_last_hdr, (unsigned)ha_decoded, (unsigned)ha_seen);
+             "{\"status\":{\"last_flap_s\":%d,\"rssi\":%d,\"fw\":\"%s\",\"ssid\":\"%s\",\"wifi_rssi\":%d,\"diag\":\"hdr=%04x dec=%u seen=%u\"}}",
+             age, ha_last_rssi, esp_app_get_description()->version, ssid, wrssi, ha_last_hdr,
+             (unsigned)ha_decoded, (unsigned)ha_seen);
     ha_http_post("status", json);
     ha_seen = 0;   // reset the per-heartbeat check-in counter
 }
