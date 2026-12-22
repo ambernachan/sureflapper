@@ -1194,7 +1194,7 @@ static void ha_task(void *a)
             else ESP_LOGW(TAG, "ha: wifi down, dropped %s %s", ev.pet, ev.io);
         }
         int64_t now = esp_timer_get_time();
-        if (wifi_up && now - last_status > 120000000LL) {   // heartbeat every ~2 min
+        if (wifi_up && now - last_status > 30000000LL) {    // heartbeat every ~30 s
             last_status = now;
             ha_post_status();
             ha_post_raw();
