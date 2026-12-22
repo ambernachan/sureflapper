@@ -1033,7 +1033,7 @@ static void update_sink_addrs(void)
 
 #ifdef CLOUD_ENABLED
 // ---- Standalone cloud push: decode a first-record movement with the baked keystream,
-//      map chip -> pet, and POST in/out crossings to the Cloudflare /ingest endpoint. ----
+//      map chip -> pet, and POST in/out crossings to the Home Assistant webhook. ----
 typedef struct { char pet[20]; char io[12]; } cloud_ev_t;   // io: in / out / looked in / looked out
 static QueueHandle_t cloud_q;
 static volatile int64_t cloud_last_flap_us;   // when we last heard any flap frame
@@ -1081,12 +1081,11 @@ static void cloud_decode(const uint8_t *b, int len)
     xQueueSend(cloud_q, &ev, 0);
 }
 
-// POST to the Worker, retrying: on the shared antenna a TLS connect occasionally
-// fails (ESP_ERR_HTTP_CONNECT), and a dropped upload would lose a cat crossing.
+// POST to the Home Assistant webhook (CLOUD_INGEST_URL), retrying: on the shared antenna a
+// connect occasionally fails (ESP_ERR_HTTP_CONNECT), and a dropped upload would lose a cat
+// crossing. The webhook id in the URL is the only credential; no auth header is sent.
 static bool cloud_http_post(const char *label, const char *json)
 {
-    char auth[160];
-    snprintf(auth, sizeof auth, "Bearer %s", CLOUD_INGEST_SECRET);
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (!wifi_up) return false;
         esp_http_client_config_t cfg = {
@@ -1098,7 +1097,6 @@ static bool cloud_http_post(const char *label, const char *json)
         esp_http_client_handle_t c = esp_http_client_init(&cfg);
         if (!c) return false;
         esp_http_client_set_header(c, "Content-Type", "application/json");
-        esp_http_client_set_header(c, "Authorization", auth);
         esp_http_client_set_post_field(c, json, strlen(json));
         esp_err_t e = esp_http_client_perform(c);
         int code = e == ESP_OK ? esp_http_client_get_status_code(c) : -1;
