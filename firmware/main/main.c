@@ -50,8 +50,8 @@
 #include "driver/uart.h"
 #include <unistd.h>
 #include <fcntl.h>
-#if __has_include("ha_cfg.h")
-#include "ha_cfg.h"
+#if __has_include("hub_cfg.h")
+#include "hub_cfg.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #define HA_ENABLED 1
@@ -1042,13 +1042,13 @@ static volatile uint16_t ha_last_hdr;      // session header of the last data-li
 static volatile uint32_t ha_decoded;       // crossings decoded so far
 static volatile uint32_t ha_seen;          // flap frames heard since the last heartbeat
 
-static inline int ha_ks(int p) { return (p >= 0 && p < 96) ? HA_KS[p] : -1; }
+static inline int ha_ks(int p) { return (p >= 0 && p < 96) ? HUB_KS[p] : -1; }
 
 static void ha_decode(const uint8_t *b, int len)
 {
     if (!ha_q || len < 33) return;
     if (b[0] == 0x01) ha_last_hdr = ((uint16_t)b[2] << 8) | b[3];
-    if (b[2] != HA_SESSION_H0 || b[3] != HA_SESSION_H1) return;
+    if (b[2] != HUB_SESSION_H0 || b[3] != HUB_SESSION_H1) return;
     if (ha_ks(5) < 0 || (b[5] ^ ha_ks(5)) != 0x84) return;   // uplink
     if (ha_ks(7) < 0 || (b[7] ^ ha_ks(7)) != 0x13) return;   // first record = movement
     if (ha_ks(23) < 0 || ha_ks(24) < 0) return;
@@ -1066,8 +1066,8 @@ static void ha_decode(const uint8_t *b, int len)
     snprintf(chipstr, sizeof chipstr, "%03u%012llu",
              (unsigned)(v >> 38), (unsigned long long)(v & ((1ULL << 38) - 1)));
     const char *pet = NULL;
-    for (int i = 0; i < HA_PET_COUNT; i++)
-        if (!strcmp(chipstr, HA_PET_CHIP[i])) pet = HA_PET_NAME[i];
+    for (int i = 0; i < HUB_PET_COUNT; i++)
+        if (!strcmp(chipstr, HUB_PET_CHIP[i])) pet = HUB_PET_NAME[i];
     if (!pet) return;
     // dedup: ignore a repeat of the same pet+direction within 5 s (frame retransmits)
     static char lp[20]; static char li[12]; static int64_t lt;
