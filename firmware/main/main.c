@@ -1081,7 +1081,7 @@ static void ha_decode(const uint8_t *b, int len)
     xQueueSend(ha_q, &ev, 0);
 }
 
-// POST to the Home Assistant webhook (HA_INGEST_URL), retrying: on the shared antenna a
+// POST to the Home Assistant webhook (HA_WEBHOOK_URL), retrying: on the shared antenna a
 // connect occasionally fails (ESP_ERR_HTTP_CONNECT), and a dropped upload would lose a cat
 // crossing. The webhook id in the URL is the only credential; no auth header is sent.
 static bool ha_http_post(const char *label, const char *json)
@@ -1089,7 +1089,7 @@ static bool ha_http_post(const char *label, const char *json)
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (!wifi_up) return false;
         esp_http_client_config_t cfg = {
-            .url = HA_INGEST_URL,
+            .url = HA_WEBHOOK_URL,
             .method = HTTP_METHOD_POST,
             .crt_bundle_attach = esp_crt_bundle_attach,
             .timeout_ms = 8000,
