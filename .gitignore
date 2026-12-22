@@ -22,8 +22,8 @@ bridge/__pycache__/
 .env
 
 
-# Baked firmware config (keystream, pets, cloud creds)
-firmware/main/cloud_cfg.h
+# Baked firmware config (keystream, pets, Home Assistant webhook URL)
+firmware/main/ha_cfg.h
 
 # Personal files kept locally (pet photos, Wi-Fi password)
 

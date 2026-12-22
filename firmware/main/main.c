@@ -50,11 +50,11 @@
 #include "driver/uart.h"
 #include <unistd.h>
 #include <fcntl.h>
-#if __has_include("cloud_cfg.h")
-#include "cloud_cfg.h"
+#if __has_include("ha_cfg.h")
+#include "ha_cfg.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
-#define CLOUD_ENABLED 1
+#define HA_ENABLED 1
 #endif
 
 // ESP32-C6 802.15.4 timing and power (found by sniffing a Cat Flap Connect):
@@ -442,7 +442,7 @@ static uint32_t zseq;
 
 static uint8_t hub_mac[8] = { 0x80, 0x1f, 0x12, 0xff, 0xfe, 0x00, 0x01, 0x02 };
 static volatile bool r154_started, radio_paused;
-static volatile bool cloud_bursting;  // Wi-Fi intentionally held down for full 802.15.4 RX (cloud burst)
+static volatile bool ha_bursting;  // Wi-Fi intentionally held down for full 802.15.4 RX (HA push burst)
 static void hub_log_str(const char *ev, const char *t);
 
 // Runtime tuning knobs kb[0..11]:
@@ -574,7 +574,7 @@ static void radio_task(void *a)
                                        : (use5g ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM));
         }
         if (!r154_started) continue;
-#ifdef CLOUD_ENABLED
+#ifdef HA_ENABLED
         // While Wi-Fi is not connected, give it the shared antenna so its scan can see the
         // access point (otherwise: "reason 201 / scan: 0 APs" for minutes after every boot).
         // The flap radio resumes in the timed windows below as soon as we have an IP.
@@ -660,7 +660,7 @@ static void wifi_ev(void *a, esp_event_base_t b, int32_t id, void *d)
         wifi_event_sta_disconnected_t *e = d;
         wifi_up = false;
         led_wifi = false;
-        if (cloud_bursting) { disc_last = e->reason; return; }  // intentional Wi-Fi stop during a burst
+        if (ha_bursting) { disc_last = e->reason; return; }  // intentional Wi-Fi stop during a burst
         if (r154_started && !use5g) radio_cmd = 1;
         disc_last = e->reason;
         if (disc_cnt < 255) disc_cnt++;
@@ -889,9 +889,9 @@ static void send_cmd_now(const uint8_t *dst)
     hub_log("txcmd ", txpkt, txlen);
 }
 
-#ifdef CLOUD_ENABLED
-static void cloud_decode(const uint8_t *b, int len);
-static void cloud_raw(const uint8_t *b, int len, int rssi);
+#ifdef HA_ENABLED
+static void ha_decode(const uint8_t *b, int len);
+static void ha_raw(const uint8_t *b, int len, int rssi);
 #endif
 
 static void hub_handle(const rxf_t *r)
@@ -912,9 +912,9 @@ static void hub_handle(const rxf_t *r)
     const uint8_t *p = d + o;
     int n = len - o;
     if (n < 1) return;
-#ifdef CLOUD_ENABLED
-    cloud_decode(p, n);   // SureFlap payload (MAC header + FCS stripped)
-    cloud_raw(p, n, r->rssi);
+#ifdef HA_ENABLED
+    ha_decode(p, n);   // SureFlap payload (MAC header + FCS stripped)
+    ha_raw(p, n, r->rssi);
 #endif
 
     uint8_t out[8];
@@ -1031,34 +1031,34 @@ static void update_sink_addrs(void)
     stat_to.sin_port = htons(STAT_PORT);
 }
 
-#ifdef CLOUD_ENABLED
-// ---- Standalone cloud push: decode a first-record movement with the baked keystream,
+#ifdef HA_ENABLED
+// ---- Standalone Home Assistant push: decode a first-record movement with the baked keystream,
 //      map chip -> pet, and POST in/out crossings to the Home Assistant webhook. ----
-typedef struct { char pet[20]; char io[12]; } cloud_ev_t;   // io: in / out / looked in / looked out
-static QueueHandle_t cloud_q;
-static volatile int64_t cloud_last_flap_us;   // when we last heard any flap frame
-static volatile int cloud_last_rssi;
-static volatile uint16_t cloud_last_hdr;      // session header of the last data-like frame
-static volatile uint32_t cloud_decoded;       // crossings decoded so far
-static volatile uint32_t cloud_seen;          // flap frames heard since the last heartbeat
+typedef struct { char pet[20]; char io[12]; } ha_ev_t;   // io: in / out / looked in / looked out
+static QueueHandle_t ha_q;
+static volatile int64_t ha_last_flap_us;   // when we last heard any flap frame
+static volatile int ha_last_rssi;
+static volatile uint16_t ha_last_hdr;      // session header of the last data-like frame
+static volatile uint32_t ha_decoded;       // crossings decoded so far
+static volatile uint32_t ha_seen;          // flap frames heard since the last heartbeat
 
-static inline int cloud_ks(int p) { return (p >= 0 && p < 96) ? CLOUD_KS[p] : -1; }
+static inline int ha_ks(int p) { return (p >= 0 && p < 96) ? HA_KS[p] : -1; }
 
-static void cloud_decode(const uint8_t *b, int len)
+static void ha_decode(const uint8_t *b, int len)
 {
-    if (!cloud_q || len < 33) return;
-    if (b[0] == 0x01) cloud_last_hdr = ((uint16_t)b[2] << 8) | b[3];
-    if (b[2] != CLOUD_SESSION_H0 || b[3] != CLOUD_SESSION_H1) return;
-    if (cloud_ks(5) < 0 || (b[5] ^ cloud_ks(5)) != 0x84) return;   // uplink
-    if (cloud_ks(7) < 0 || (b[7] ^ cloud_ks(7)) != 0x13) return;   // first record = movement
-    if (cloud_ks(23) < 0 || cloud_ks(24) < 0) return;
-    int dir = ((b[23] ^ cloud_ks(23)) << 8) | (b[24] ^ cloud_ks(24));
+    if (!ha_q || len < 33) return;
+    if (b[0] == 0x01) ha_last_hdr = ((uint16_t)b[2] << 8) | b[3];
+    if (b[2] != HA_SESSION_H0 || b[3] != HA_SESSION_H1) return;
+    if (ha_ks(5) < 0 || (b[5] ^ ha_ks(5)) != 0x84) return;   // uplink
+    if (ha_ks(7) < 0 || (b[7] ^ ha_ks(7)) != 0x13) return;   // first record = movement
+    if (ha_ks(23) < 0 || ha_ks(24) < 0) return;
+    int dir = ((b[23] ^ ha_ks(23)) << 8) | (b[24] ^ ha_ks(24));
     const char *io = dir == 0x0101 ? "in" : dir == 0x0000 ? "out"
                    : dir == 0x0201 ? "looked in" : dir == 0x0200 ? "looked out" : NULL;
     if (!io) return;                                              // status codes, not pet activity
-    for (int i = 25; i <= 31; i++) if (cloud_ks(i) < 0) return;
+    for (int i = 25; i <= 31; i++) if (ha_ks(i) < 0) return;
     uint8_t chip[7];
-    for (int i = 0; i < 7; i++) chip[i] = b[25 + i] ^ cloud_ks(25 + i);
+    for (int i = 0; i < 7; i++) chip[i] = b[25 + i] ^ ha_ks(25 + i);
     if (chip[6] != 0x01) return;                                 // not an FDX-B pet chip
     uint64_t v = 0;
     for (int i = 0; i < 6; i++) v |= (uint64_t)chip[i] << (8 * i);
@@ -1066,30 +1066,30 @@ static void cloud_decode(const uint8_t *b, int len)
     snprintf(chipstr, sizeof chipstr, "%03u%012llu",
              (unsigned)(v >> 38), (unsigned long long)(v & ((1ULL << 38) - 1)));
     const char *pet = NULL;
-    for (int i = 0; i < CLOUD_PET_COUNT; i++)
-        if (!strcmp(chipstr, CLOUD_PET_CHIP[i])) pet = CLOUD_PET_NAME[i];
+    for (int i = 0; i < HA_PET_COUNT; i++)
+        if (!strcmp(chipstr, HA_PET_CHIP[i])) pet = HA_PET_NAME[i];
     if (!pet) return;
     // dedup: ignore a repeat of the same pet+direction within 5 s (frame retransmits)
     static char lp[20]; static char li[12]; static int64_t lt;
     int64_t now = esp_timer_get_time();
     if (!strcmp(lp, pet) && !strcmp(li, io) && now - lt < 5000000) return;
     snprintf(lp, sizeof lp, "%s", pet); snprintf(li, sizeof li, "%s", io); lt = now;
-    cloud_ev_t ev;
+    ha_ev_t ev;
     snprintf(ev.pet, sizeof ev.pet, "%s", pet);
     snprintf(ev.io, sizeof ev.io, "%s", io);
-    cloud_decoded++;
-    xQueueSend(cloud_q, &ev, 0);
+    ha_decoded++;
+    xQueueSend(ha_q, &ev, 0);
 }
 
-// POST to the Home Assistant webhook (CLOUD_INGEST_URL), retrying: on the shared antenna a
+// POST to the Home Assistant webhook (HA_INGEST_URL), retrying: on the shared antenna a
 // connect occasionally fails (ESP_ERR_HTTP_CONNECT), and a dropped upload would lose a cat
 // crossing. The webhook id in the URL is the only credential; no auth header is sent.
-static bool cloud_http_post(const char *label, const char *json)
+static bool ha_http_post(const char *label, const char *json)
 {
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (!wifi_up) return false;
         esp_http_client_config_t cfg = {
-            .url = CLOUD_INGEST_URL,
+            .url = HA_INGEST_URL,
             .method = HTTP_METHOD_POST,
             .crt_bundle_attach = esp_crt_bundle_attach,
             .timeout_ms = 8000,
@@ -1101,7 +1101,7 @@ static bool cloud_http_post(const char *label, const char *json)
         esp_err_t e = esp_http_client_perform(c);
         int code = e == ESP_OK ? esp_http_client_get_status_code(c) : -1;
         esp_http_client_cleanup(c);
-        ESP_LOGW(TAG, "cloud %s try %d -> %s (http %d)", label, attempt,
+        ESP_LOGW(TAG, "ha %s try %d -> %s (http %d)", label, attempt,
                  e == ESP_OK ? "ok" : esp_err_to_name(e), code);
         if (e == ESP_OK && code >= 200 && code < 300) return true;
         vTaskDelay(pdMS_TO_TICKS(attempt * 1500));
@@ -1109,7 +1109,7 @@ static bool cloud_http_post(const char *label, const char *json)
     return false;
 }
 
-static void cloud_post_event(const cloud_ev_t *ev)
+static void ha_post_event(const ha_ev_t *ev)
 {
     // only real crossings set in/out (and so the "Now" status); looks are history-only
     const char *inout = !strcmp(ev->io, "in") ? "\"in\"" : !strcmp(ev->io, "out") ? "\"out\"" : "null";
@@ -1117,13 +1117,13 @@ static void cloud_post_event(const cloud_ev_t *ev)
     snprintf(json, sizeof json,
              "{\"events\":[{\"pet\":\"%s\",\"direction\":\"%s\",\"inout\":%s}]}",
              ev->pet, ev->io, inout);
-    cloud_http_post(ev->pet, json);
+    ha_http_post(ev->pet, json);
 }
 
-static void cloud_post_status(void)
+static void ha_post_status(void)
 {
     int64_t now = esp_timer_get_time();
-    int age = cloud_last_flap_us ? (int)((now - cloud_last_flap_us) / 1000000) : -1;
+    int age = ha_last_flap_us ? (int)((now - ha_last_flap_us) / 1000000) : -1;
     char ssid[33] = "";
     int wrssi = 0;
     wifi_ap_record_t ap;
@@ -1134,40 +1134,40 @@ static void cloud_post_status(void)
     char json[360];
     snprintf(json, sizeof json,
              "{\"status\":{\"last_flap_s\":%d,\"rssi\":%d,\"fw\":\"1.0.0\",\"ssid\":\"%s\",\"wifi_rssi\":%d,\"diag\":\"hdr=%04x dec=%u seen=%u\"}}",
-             age, cloud_last_rssi, ssid, wrssi, cloud_last_hdr, (unsigned)cloud_decoded, (unsigned)cloud_seen);
-    cloud_http_post("status", json);
-    cloud_seen = 0;   // reset the per-heartbeat check-in counter
+             age, ha_last_rssi, ssid, wrssi, ha_last_hdr, (unsigned)ha_decoded, (unsigned)ha_seen);
+    ha_http_post("status", json);
+    ha_seen = 0;   // reset the per-heartbeat check-in counter
 }
 
 // ---- Raw data-frame log (debugging): every SureFlap data frame the hub hears,
-//      uploaded in batches; the cloud keeps ~8 days. Check-ins are not logged. ----
-typedef struct { uint8_t len; int8_t rssi; int64_t t_us; uint8_t d[120]; } cloud_raw_t;
-static QueueHandle_t cloud_rawq;
+//      uploaded in batches; Home Assistant keeps the history. Check-ins are not logged. ----
+typedef struct { uint8_t len; int8_t rssi; int64_t t_us; uint8_t d[120]; } ha_raw_t;
+static QueueHandle_t ha_rawq;
 
-static void cloud_raw(const uint8_t *b, int len, int rssi)
+static void ha_raw(const uint8_t *b, int len, int rssi)
 {
-    if (!cloud_rawq || len < 8 || b[0] != 0x01) return;   // SureFlap data frames only
+    if (!ha_rawq || len < 8 || b[0] != 0x01) return;   // SureFlap data frames only
     static uint8_t last[120]; static int last_len; static int64_t last_t;
     int64_t now = esp_timer_get_time();
     int n = len > 120 ? 120 : len;
     if (n == last_len && !memcmp(last, b, n) && now - last_t < 2000000) return;  // retransmit
     memcpy(last, b, n); last_len = n; last_t = now;
-    cloud_raw_t r = { .len = (uint8_t)n, .rssi = (int8_t)rssi, .t_us = now };
+    ha_raw_t r = { .len = (uint8_t)n, .rssi = (int8_t)rssi, .t_us = now };
     memcpy(r.d, b, n);
-    xQueueSend(cloud_rawq, &r, 0);   // drop if the buffer is full
+    xQueueSend(ha_rawq, &r, 0);   // drop if the buffer is full
 }
 
-static void cloud_post_raw(void)
+static void ha_post_raw(void)
 {
-    if (!cloud_rawq || !uxQueueMessagesWaiting(cloud_rawq)) return;
+    if (!ha_rawq || !uxQueueMessagesWaiting(ha_rawq)) return;
     const int cap = 6000;
     char *json = malloc(cap);
     if (!json) return;
     int k = snprintf(json, cap, "{\"raw\":[");
-    cloud_raw_t r;
+    ha_raw_t r;
     int cnt = 0;
     int64_t now = esp_timer_get_time();
-    while (k < cap - 320 && xQueueReceive(cloud_rawq, &r, 0) == pdTRUE) {
+    while (k < cap - 320 && xQueueReceive(ha_rawq, &r, 0) == pdTRUE) {
         k += snprintf(json + k, cap - k, "%s{\"rssi\":%d,\"age_ms\":%d,\"hex\":\"",
                       cnt ? "," : "", r.rssi, (int)((now - r.t_us) / 1000));
         for (int i = 0; i < r.len; i++) k += snprintf(json + k, cap - k, "%02x", r.d[i]);
@@ -1175,27 +1175,27 @@ static void cloud_post_raw(void)
         cnt++;
     }
     snprintf(json + k, cap - k, "]}");
-    cloud_http_post("raw", json);
+    ha_http_post("raw", json);
     free(json);
 }
 
-static void cloud_task(void *a)
+static void ha_task(void *a)
 {
-    cloud_ev_t ev;
+    ha_ev_t ev;
     int64_t last_status = 0;
     for (;;) {
-        if (xQueueReceive(cloud_q, &ev, pdMS_TO_TICKS(20000)) == pdTRUE) {
+        if (xQueueReceive(ha_q, &ev, pdMS_TO_TICKS(20000)) == pdTRUE) {
             for (int i = 0; i < 300 && !wifi_up; i++) vTaskDelay(pdMS_TO_TICKS(100));
-            if (wifi_up) { cloud_post_event(&ev); cloud_post_raw(); }   // ship the event's frames too
-            else ESP_LOGW(TAG, "cloud: wifi down, dropped %s %s", ev.pet, ev.io);
+            if (wifi_up) { ha_post_event(&ev); ha_post_raw(); }   // ship the event's frames too
+            else ESP_LOGW(TAG, "ha: wifi down, dropped %s %s", ev.pet, ev.io);
         }
         int64_t now = esp_timer_get_time();
         if (wifi_up && now - last_status > 120000000LL) {   // heartbeat every ~2 min
             last_status = now;
-            cloud_post_status();
-            cloud_post_raw();
-        } else if (wifi_up && uxQueueMessagesWaiting(cloud_rawq) >= 12) {
-            cloud_post_raw();                                 // buffer filling up: flush early
+            ha_post_status();
+            ha_post_raw();
+        } else if (wifi_up && uxQueueMessagesWaiting(ha_rawq) >= 12) {
+            ha_post_raw();                                 // buffer filling up: flush early
         }
     }
 }
@@ -1215,8 +1215,8 @@ static void send_task(void *a)
         crumb[0] = 2;
         led_rx = true;
         if (f.ch == cur_ch) hub_handle(&f);
-#ifdef CLOUD_ENABLED
-        if (f.ch == cur_ch) { cloud_last_flap_us = esp_timer_get_time(); cloud_last_rssi = f.rssi; cloud_seen++; }
+#ifdef HA_ENABLED
+        if (f.ch == cur_ch) { ha_last_flap_us = esp_timer_get_time(); ha_last_rssi = f.rssi; ha_seen++; }
 #endif
         crumb[0] = 3;
         if (link_uart_ok) {
@@ -1703,8 +1703,8 @@ void app_main(void)
         nvs_close(lh);
     }
     link_uart = (lv == 1);
-#ifdef CLOUD_ENABLED
-    link_uart = false;   // standalone cloud build runs Wi-Fi
+#ifdef HA_ENABLED
+    link_uart = false;   // standalone build runs Wi-Fi
 #endif
     cmd_lock = xSemaphoreCreateMutex();
     link_start();
@@ -1735,10 +1735,10 @@ void app_main(void)
         wifi_start();
     }
     xTaskCreate(send_task, "send", 8192, NULL, 6, NULL);
-#ifdef CLOUD_ENABLED
-    cloud_q = xQueueCreate(16, sizeof(cloud_ev_t));
-    cloud_rawq = xQueueCreate(16, sizeof(cloud_raw_t));
-    xTaskCreate(cloud_task, "cloud", 8192, NULL, 4, NULL);
+#ifdef HA_ENABLED
+    ha_q = xQueueCreate(16, sizeof(ha_ev_t));
+    ha_rawq = xQueueCreate(16, sizeof(ha_raw_t));
+    xTaskCreate(ha_task, "ha_push", 8192, NULL, 4, NULL);
 #endif
     xTaskCreate(ctrl_task, "ctrl", 6144, NULL, 4, NULL);
     xTaskCreate(wd_task, "wd", 4096, NULL, 3, NULL);
