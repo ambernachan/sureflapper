@@ -54,6 +54,18 @@
 #include "hub_cfg.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_hs_adv.h"
+#include "host/ble_hs_mbuf.h"
+#include "host/ble_uuid.h"
+#include "host/util/util.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include "mbedtls/aes.h"
+#include "esp_http_server.h"
 #define HA_ENABLED 1
 #endif
 
@@ -465,6 +477,13 @@ static void hub_log_str(const char *ev, const char *t);
 // always-on RX (0) Wi-Fi barely receives: most bridge commands were lost.
 // kb[7] = 2: no Wi-Fi power save; more bridge commands arrive (14/20 vs 10/20).
 static volatile int kb[12] = { 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, HUB_REPLY_DELAY_HALF_MS };
+#ifdef HA_ENABLED
+static volatile bool lux_scan_pause = true;
+static volatile bool lux_scan_active;
+static volatile bool lux_synced;
+static volatile bool lux_ctrl_active;
+static uint8_t lux_own_addr_type;
+#endif
 static volatile bool dev_online;
 static volatile int radio_cmd; // 1 = sleep, 2 = wake
 static volatile int64_t last_beacon_us;
@@ -602,10 +621,18 @@ static void radio_task(void *a)
                 off_at = seen + 700000;
             }
             if (hold_awake_until_us > off_at) off_at = hold_awake_until_us;
+#ifdef HA_ENABLED
+            // Stop scanning well before the next 802.15.4 listen window (task ticks at 100 ms;
+            // the BLE scan controller task polls every 20 ms).
+            if (!awake && now >= next_on - 150000) lux_scan_pause = true;
+#endif
             if (awake && now > off_at) {
                 if (esp_ieee802154_sleep() != ESP_OK) sleep_err++;
                 awake = false;
                 radio_paused = true;
+#ifdef HA_ENABLED
+                lux_scan_pause = false;   // 802.15.4 asleep: let the BLE observer scan
+#endif
                 if (!hit && ++misses >= 2) synced = false;
                 hit = false;
                 if (synced) {
@@ -616,6 +643,9 @@ static void radio_task(void *a)
             } else if (!awake && now >= next_on) {
                 esp_ieee802154_set_channel(cur_ch);
                 if (esp_ieee802154_receive() != ESP_OK) wake_err++;
+#ifdef HA_ENABLED
+                lux_scan_pause = true;    // keep BLE quiet during the 802.15.4 window
+#endif
                 wakes++;
                 awake = true;
                 radio_paused = false;
@@ -1087,10 +1117,14 @@ static void ha_decode(const uint8_t *b, int len)
 // POST to the Home Assistant webhook (HA_WEBHOOK_URL), retrying: on the shared antenna a
 // connect occasionally fails (ESP_ERR_HTTP_CONNECT), and a dropped upload would lose a cat
 // crossing. The webhook id in the URL is the only credential; no auth header is sent.
+static SemaphoreHandle_t ha_http_lock;
+
 static bool ha_http_post(const char *label, const char *json)
 {
+    if (ha_http_lock) xSemaphoreTake(ha_http_lock, portMAX_DELAY);
+    bool ok = false;
     for (int attempt = 1; attempt <= 3; attempt++) {
-        if (!wifi_up) return false;
+        if (!wifi_up) break;
         esp_http_client_config_t cfg = {
             .url = HA_WEBHOOK_URL,
             .method = HTTP_METHOD_POST,
@@ -1098,7 +1132,7 @@ static bool ha_http_post(const char *label, const char *json)
             .timeout_ms = 8000,
         };
         esp_http_client_handle_t c = esp_http_client_init(&cfg);
-        if (!c) return false;
+        if (!c) break;
         esp_http_client_set_header(c, "Content-Type", "application/json");
         esp_http_client_set_post_field(c, json, strlen(json));
         esp_err_t e = esp_http_client_perform(c);
@@ -1106,10 +1140,11 @@ static bool ha_http_post(const char *label, const char *json)
         esp_http_client_cleanup(c);
         ESP_LOGW(TAG, "ha %s try %d -> %s (http %d)", label, attempt,
                  e == ESP_OK ? "ok" : esp_err_to_name(e), code);
-        if (e == ESP_OK && code >= 200 && code < 300) return true;
+        if (e == ESP_OK && code >= 200 && code < 300) { ok = true; break; }
         vTaskDelay(pdMS_TO_TICKS(attempt * 1500));
     }
-    return false;
+    if (ha_http_lock) xSemaphoreGive(ha_http_lock);
+    return ok;
 }
 
 static void ha_post_event(const ha_ev_t *ev)
@@ -1201,6 +1236,903 @@ static void ha_task(void *a)
         } else if (wifi_up && uxQueueMessagesWaiting(ha_rawq) >= 12) {
             ha_post_raw();                                 // buffer filling up: flush early
         }
+    }
+}
+
+// ---- Luxaflex PowerView Gen 3 BLE listener ----------------------------------
+// Listens for the shades' BLE advertisements (company ID 2073, 9-byte V2 record)
+// and pushes their absolute positions/tilt/battery to the HA webhook alongside the
+// cat flap feed.  No GATT connection or home key is needed just to see state.
+#define LUX_MAX 8
+typedef struct {
+    char name[32];
+    uint8_t addr[6];
+    uint8_t addr_type;
+    uint16_t home_id;
+    uint8_t type_id;
+    uint16_t pos1;       // tenths of percent
+    uint16_t pos2;       // tenths of percent
+    uint8_t pos3;
+    uint8_t tilt;
+    uint8_t battery;     // percent (0/20/50/100)
+    uint8_t flags;
+    int8_t rssi;
+} lux_shade_t;
+static lux_shade_t lux_tbl[LUX_MAX];
+static int lux_count;
+static volatile uint32_t lux_gen;
+static portMUX_TYPE lux_mux = portMUX_INITIALIZER_UNLOCKED;
+void ble_store_config_init(void);
+
+static void lux_handle_disc(const struct ble_gap_disc_desc *d)
+{
+    const uint8_t *p = d->data;
+    int len = d->length_data;
+    char name[32] = "";
+    uint8_t mfg[9];
+    bool have_mfg = false;
+    for (int o = 0; o + 1 < len; ) {
+        int l = p[o];
+        if (l == 0 || o + 1 + l > len) break;
+        uint8_t type = p[o + 1];
+        const uint8_t *v = p + o + 2;
+        int vl = l - 1;
+        if ((type == 0x08 || type == 0x09) && vl > 0) {
+            int n = vl < (int)sizeof(name) - 1 ? vl : (int)sizeof(name) - 1;
+            memcpy(name, v, n); name[n] = 0;
+        } else if (type == 0xFF && vl >= 11 && v[0] == 0x19 && v[1] == 0x08 && vl - 2 == 9) {
+            memcpy(mfg, v + 2, 9); have_mfg = true;
+        }
+        o += 1 + l;
+    }
+    if (!have_mfg) return;
+    uint8_t addr[6];
+    memcpy(addr, d->addr.val, 6);
+    // V2 record fields
+    uint16_t home = (uint16_t)mfg[0] | ((uint16_t)mfg[1] << 8);
+    uint8_t type_id = mfg[2];
+    uint8_t flags = mfg[3] & 3;
+    uint16_t pos1 = (uint16_t)(((mfg[4] & 0x0f) << 6) | ((mfg[3] >> 2) & 0x3f));
+    uint16_t pos2 = (uint16_t)((((uint16_t)mfg[5] << 4) | (mfg[4] >> 4)) >> 2);
+    uint8_t pos3 = mfg[6], tilt = mfg[7];
+    static const uint8_t bat_map[4] = {0, 20, 50, 100};
+    uint8_t bat = bat_map[(mfg[8] >> 6) & 3];
+
+    taskENTER_CRITICAL(&lux_mux);
+    int idx = -1;
+    for (int i = 0; i < lux_count; i++) {
+        if (!memcmp(lux_tbl[i].addr, addr, 6) || (name[0] && !strcmp(lux_tbl[i].name, name))) {
+            idx = i; break;
+        }
+    }
+    if (idx < 0) {
+        if (lux_count < LUX_MAX) idx = lux_count++;
+        else idx = LUX_MAX - 1; // overwrite last if full
+        memset(&lux_tbl[idx], 0, sizeof(lux_tbl[idx]));
+        if (name[0]) snprintf(lux_tbl[idx].name, sizeof(lux_tbl[idx].name), "%s", name);
+        else snprintf(lux_tbl[idx].name, sizeof(lux_tbl[idx].name), "%02x%02x%02x%02x%02x%02x",
+                      addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+        memcpy(lux_tbl[idx].addr, addr, 6);
+        lux_tbl[idx].type_id = type_id;
+        lux_tbl[idx].home_id = home;
+        lux_gen++;
+    } else {
+        if (name[0] && strcmp(lux_tbl[idx].name, name)) {
+            snprintf(lux_tbl[idx].name, sizeof(lux_tbl[idx].name), "%s", name);
+            lux_gen++;
+        }
+        if (lux_tbl[idx].pos1 != pos1 || lux_tbl[idx].pos2 != pos2 ||
+            lux_tbl[idx].pos3 != pos3 || lux_tbl[idx].tilt != tilt ||
+            lux_tbl[idx].battery != bat || lux_tbl[idx].flags != flags) lux_gen++;
+    }
+    lux_tbl[idx].home_id = home;
+    lux_tbl[idx].type_id = type_id;
+    lux_tbl[idx].pos1 = pos1; lux_tbl[idx].pos2 = pos2;
+    lux_tbl[idx].pos3 = pos3; lux_tbl[idx].tilt = tilt;
+    lux_tbl[idx].battery = bat; lux_tbl[idx].flags = flags;
+    lux_tbl[idx].addr_type = d->addr.type;
+    lux_tbl[idx].rssi = d->rssi;
+    taskEXIT_CRITICAL(&lux_mux);
+}
+
+static int lux_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event->type == BLE_GAP_EVENT_DISC) lux_handle_disc(&event->disc);
+    else if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) lux_scan_active = false;
+    return 0;
+}
+
+static void lux_on_reset(int reason)
+{
+    ESP_LOGW(TAG, "lux BLE reset reason=%d", reason);
+    lux_synced = false;
+    lux_scan_active = false;
+}
+
+static void lux_on_sync(void)
+{
+    if (ble_hs_util_ensure_addr(0) != 0) return;
+    if (ble_hs_id_infer_auto(0, &lux_own_addr_type) != 0) return;
+    lux_synced = true;
+    ESP_LOGW(TAG, "lux BLE host synced");
+}
+
+static void lux_host_task(void *arg)
+{
+    (void)arg;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void lux_start_scan(void)
+{
+    struct ble_gap_disc_params dp = {0};
+    dp.passive = 1;
+    dp.filter_duplicates = 0;
+    dp.itvl = 0x00A0;    // 100 ms scan interval
+    dp.window = 0x0030;  // 30 ms scan window (~30% duty)
+    int rc = ble_gap_disc(lux_own_addr_type, BLE_HS_FOREVER, &dp, lux_gap_event, NULL);
+    if (rc == 0) lux_scan_active = true;
+    else ESP_LOGW(TAG, "lux BLE scan start failed rc=%d", rc);
+}
+
+// ---- PowerView shade emulator (key extraction) -------------------------------
+// Activated with "pv_emu on" on the UDP control port; emulates a Hunter Douglas
+// shade named myPVcover so the PowerView app can adopt it and hand over the home
+// key.  The key is logged as HUB pvkey <hex> and stored in NVS; "pv_emu off"
+// stops the emulator so the temporary shade can be deleted from the app.
+#define PV_SW_VERSION 391
+#define PV_TYP_ID 42
+#define PV_MODEL_ID 224
+#define PV_FW_REV 27
+#define PV_HW_REV 171103
+#define PV_BATTERY_LEVEL 42
+#define PV_EMU_TIMEOUT_US (15LL * 60 * 1000000)
+
+enum {
+    PV_CHR_COVER = 1, PV_CHR_UNKNOWN, PV_CHR_FW, PV_CHR_BAT,
+    PV_CHR_SW, PV_CHR_SER, PV_CHR_MAN, PV_CHR_MOD, PV_CHR_FWR, PV_CHR_HWR,
+};
+
+static volatile bool pv_emu_active, pv_emu_running, pv_adv_running;
+static int64_t pv_emu_start_us;
+static int64_t pv_adv_retry_us;
+static uint8_t pv_home_key[16];
+static uint16_t pv_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t pv_chr_cover_handle, pv_chr_unknown_handle, pv_chr_fw_handle;
+static uint8_t pv_fw_val[64];
+static uint16_t pv_fw_len;
+
+static ble_uuid_any_t pv_uuid_cov_svc, pv_uuid_cov_chr, pv_uuid_xxx_chr;
+static ble_uuid_any_t pv_uuid_fw_svc, pv_uuid_fw_chr;
+static const ble_uuid128_t pv_uuid_cov_svc_128 = BLE_UUID128_INIT(
+    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
+    0x00, 0x10, 0x00, 0x00, 0xc1, 0xfd, 0x00, 0x00);
+static const ble_uuid16_t pv_uuid_bat_svc = BLE_UUID16_INIT(0x180F);
+static const ble_uuid16_t pv_uuid_bat_chr = BLE_UUID16_INIT(0x2A19);
+static const ble_uuid16_t pv_uuid_dev_svc = BLE_UUID16_INIT(0x180A);
+static const ble_uuid16_t pv_uuid_swr_chr = BLE_UUID16_INIT(0x2A28);
+static const ble_uuid16_t pv_uuid_ser_chr = BLE_UUID16_INIT(0x2A25);
+static const ble_uuid16_t pv_uuid_man_chr = BLE_UUID16_INIT(0x2A29);
+static const ble_uuid16_t pv_uuid_mod_chr = BLE_UUID16_INIT(0x2A24);
+static const ble_uuid16_t pv_uuid_fwr_chr = BLE_UUID16_INIT(0x2A26);
+static const ble_uuid16_t pv_uuid_hwr_chr = BLE_UUID16_INIT(0x2A27);
+
+static const uint8_t pv_ret_f1dd[] = {
+    0x00, 0x04, 0x01, 0x00, 0x00, 0x00,
+    PV_SW_VERSION & 0xff, (PV_SW_VERSION >> 8) & 0xff,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t pv_ret_ffdd[] = {
+    0x00, 0x05, 0xd1, 0xa2, 0x9a, 0x42, 0x59, 0x5d, 0x5c, 0x52, 0x1b, 0x00, 0x00, 0x00,
+    PV_SW_VERSION & 0xff, (PV_SW_VERSION >> 8) & 0xff, 0x00, 0x00,
+    0x5f, 0x9c, 0x02, 0x00, 0x5f, 0x9c, 0x02, 0x00,
+    PV_TYP_ID & 0xff, PV_MODEL_ID & 0xff, 0x08,
+};
+static const uint8_t pv_ret_ff12[] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x12, 0x34, 0x56, 0xab, 0xcd, 0xef,
+};
+static const uint8_t pv_ret_ffde[] = {
+    0x08, 0x00, 0x02, 0x26, 0x72, 0x01, 0x59, 0x01, 0x00,
+};
+static const uint8_t pv_ret_fa5b[] = {
+    0x00, 0x0a, 0xa2, 0x88, 0x13, 0x00, 0x80, 0x00, 0x80,
+    0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t pv_ret_fa5a[] = { 0x00, 0x02, 0xb0 };
+
+static int pv_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg);
+static void pv_adv_start(void);
+
+static const struct ble_gatt_svc_def pv_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &pv_uuid_cov_svc.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &pv_uuid_cov_chr.u,
+                .access_cb = pv_gatt_access,
+                .arg = (void *)(uintptr_t)PV_CHR_COVER,
+                .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &pv_chr_cover_handle,
+            }, {
+                .uuid = &pv_uuid_xxx_chr.u,
+                .access_cb = pv_gatt_access,
+                .arg = (void *)(uintptr_t)PV_CHR_UNKNOWN,
+                .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &pv_chr_unknown_handle,
+            }, { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &pv_uuid_fw_svc.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &pv_uuid_fw_chr.u,
+                .access_cb = pv_gatt_access,
+                .arg = (void *)(uintptr_t)PV_CHR_FW,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &pv_chr_fw_handle,
+            }, { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &pv_uuid_bat_svc.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &pv_uuid_bat_chr.u,
+                .access_cb = pv_gatt_access,
+                .arg = (void *)(uintptr_t)PV_CHR_BAT,
+                .flags = BLE_GATT_CHR_F_READ,
+            }, { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &pv_uuid_dev_svc.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = &pv_uuid_swr_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_SW, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &pv_uuid_ser_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_SER, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &pv_uuid_man_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_MAN, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &pv_uuid_mod_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_MOD, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &pv_uuid_fwr_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_FWR, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &pv_uuid_hwr_chr.u, .access_cb = pv_gatt_access, .arg = (void *)(uintptr_t)PV_CHR_HWR, .flags = BLE_GATT_CHR_F_READ },
+            { 0 },
+        },
+    },
+    { 0 },
+};
+
+static void pv_aes_ctr(const uint8_t key[16], const uint8_t *in, uint8_t *out, size_t len)
+{
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    if (mbedtls_aes_setkey_enc(&ctx, key, 128) == 0) {
+        size_t nc_off = 0;
+        uint8_t nonce[16] = {0}, stream[16] = {0};
+        mbedtls_aes_crypt_ctr(&ctx, len, &nc_off, nonce, stream, in, out);
+    }
+    mbedtls_aes_free(&ctx);
+}
+
+static bool pv_key_present(void)
+{
+    for (int i = 0; i < 16; i++) if (pv_home_key[i]) return true;
+    return false;
+}
+
+static int pv_set_response(const uint8_t *req, const uint8_t *data, int data_len, uint8_t *out)
+{
+    int plen = data ? data_len : 1;
+    out[0] = req[0] & 0xEF;
+    out[1] = req[1];
+    out[2] = req[2];
+    out[3] = (uint8_t)plen;
+    if (data) memcpy(out + 4, data, plen);
+    else out[4] = 0;
+    int len = 4 + plen;
+    if (pv_key_present()) {
+        uint8_t enc[260];
+        pv_aes_ctr(pv_home_key, out, enc, len);
+        memcpy(out, enc, len);
+    }
+    return len;
+}
+
+static void pv_nvs_save_key(const uint8_t key[16])
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "pvkey", key, 16);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void pv_notify(uint16_t conn_handle, const uint8_t *data, int len)
+{
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE || len <= 0) return;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, (uint16_t)len);
+    if (!om) return;
+    int rc = ble_gatts_notify_custom(conn_handle, pv_chr_cover_handle, om);
+    if (rc != 0) ESP_LOGW(TAG, "pv notify failed rc=%d", rc);
+}
+
+static void pv_handle_cover_write(uint16_t conn_handle, const uint8_t *raw, int raw_len)
+{
+    if (raw_len < 4 || raw_len > 250) return;
+    uint8_t dec[260];
+    if (pv_key_present()) pv_aes_ctr(pv_home_key, raw, dec, raw_len);
+    else memcpy(dec, raw, raw_len);
+    const uint8_t *body = dec + 4;
+    uint16_t cmd = ((uint16_t)dec[0] << 8) | dec[1];
+    uint8_t dl = dec[3];
+    {
+        char t[64];
+        snprintf(t, sizeof t, "cmd=%04x len=%d", cmd, raw_len);
+        hub_log_str("pv_cmd ", t);
+    }
+    uint8_t r1[260], r2[260];
+    int n1 = 0, n2 = 0;
+
+    switch (cmd) {
+    case 0xF1DD: n1 = pv_set_response(dec, pv_ret_f1dd, sizeof(pv_ret_f1dd), r1); break;
+    case 0xF701: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xF711: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xF7B8: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xF7BA: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFA5A: n1 = pv_set_response(dec, pv_ret_fa5a, sizeof(pv_ret_fa5a), r1); break;
+    case 0xFA5B: n1 = pv_set_response(dec, pv_ret_fa5b, sizeof(pv_ret_fa5b), r1); break;
+    case 0xFAEA: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFB02:
+        n1 = pv_set_response(dec, NULL, 0, r1);
+        if (dl == 16 && raw_len >= 20) {
+            memcpy(pv_home_key, raw + 4, 16);
+            char hex[33];
+            for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", pv_home_key[i]);
+            hub_log_str("pvkey ", hex);
+            pv_nvs_save_key(pv_home_key);
+        }
+        break;
+    case 0xFF12:
+        n1 = pv_set_response(dec, NULL, 0, r1);
+        n2 = pv_set_response(dec, pv_ret_ff12, sizeof(pv_ret_ff12), r2);
+        break;
+    case 0xFF77: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFF87: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFFD7: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFFDD:
+        if (dl == 1 && body[0] == 0x04)
+            n1 = pv_set_response(dec, pv_ret_f1dd, sizeof(pv_ret_f1dd), r1);
+        else
+            n1 = pv_set_response(dec, pv_ret_ffdd, sizeof(pv_ret_ffdd), r1);
+        break;
+    case 0xFFDE: n1 = pv_set_response(dec, pv_ret_ffde, sizeof(pv_ret_ffde), r1); break;
+    case 0xFFDF: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    case 0xFFEE: n1 = pv_set_response(dec, NULL, 0, r1); break;
+    default:
+        ESP_LOGW(TAG, "pv unknown cmd %04x", cmd);
+        n1 = pv_set_response(dec, NULL, 0, r1);
+        break;
+    }
+    if (n1) pv_notify(conn_handle, r1, n1);
+    if (n2) pv_notify(conn_handle, r2, n2);
+}
+
+static int pv_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)attr_handle;
+    int id = (int)(uintptr_t)arg;
+    int rc;
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        static const char sw[] = "391", ser[] = "525C5D59429AA2D1", man[] = "Hunter Douglas",
+                          mod[] = "42", fwr[] = "27", hwr[] = "171103";
+        static const uint8_t bat[] = { PV_BATTERY_LEVEL };
+        const void *p = NULL;
+        size_t n = 0;
+        switch (id) {
+        case PV_CHR_BAT: p = bat; n = sizeof(bat); break;
+        case PV_CHR_SW: p = sw; n = sizeof(sw) - 1; break;
+        case PV_CHR_SER: p = ser; n = sizeof(ser) - 1; break;
+        case PV_CHR_MAN: p = man; n = sizeof(man) - 1; break;
+        case PV_CHR_MOD: p = mod; n = sizeof(mod) - 1; break;
+        case PV_CHR_FWR: p = fwr; n = sizeof(fwr) - 1; break;
+        case PV_CHR_HWR: p = hwr; n = sizeof(hwr) - 1; break;
+        case PV_CHR_FW: p = pv_fw_val; n = pv_fw_len; break;
+        default: p = ""; n = 0; break;
+        }
+        rc = os_mbuf_append(ctxt->om, p, n);
+        return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint8_t buf[260];
+        uint16_t len = 0;
+        if (OS_MBUF_PKTLEN(ctxt->om) > sizeof(buf)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        rc = ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &len);
+        if (rc != 0) return BLE_ATT_ERR_UNLIKELY;
+        if (id == PV_CHR_COVER) pv_handle_cover_write(conn_handle, buf, len);
+        else if (id == PV_CHR_FW) {
+            if (len > sizeof(pv_fw_val)) len = sizeof(pv_fw_val);
+            memcpy(pv_fw_val, buf, len); pv_fw_len = len;
+        }
+        return 0;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static void pv_gatt_init(void)
+{
+    ble_uuid_from_str(&pv_uuid_cov_svc, "0000fdc1-0000-1000-8000-00805f9b34fb");
+    ble_uuid_from_str(&pv_uuid_cov_chr, "cafe1001-c0ff-ee01-8000-a110ca7ab1e0");
+    ble_uuid_from_str(&pv_uuid_xxx_chr, "cafe1002-c0ff-ee01-8000-a110ca7ab1e0");
+    ble_uuid_from_str(&pv_uuid_fw_svc, "cafe8000-c0ff-ee01-8000-a110ca7ab1e0");
+    ble_uuid_from_str(&pv_uuid_fw_chr, "cafe8003-c0ff-ee01-8000-a110ca7ab1e0");
+#if CONFIG_BT_NIMBLE_GAP_SERVICE
+    ble_svc_gap_init();
+    ble_svc_gap_device_name_set("myPVcover");
+#endif
+    ble_svc_gatt_init();
+    int rc = ble_gatts_count_cfg(pv_svcs);
+    if (rc == 0) rc = ble_gatts_add_svcs(pv_svcs);
+    if (rc != 0) ESP_LOGE(TAG, "pv gatt init failed rc=%d", rc);
+    char t[64];
+    snprintf(t, sizeof t, "rc=%d cover_handle=%u", rc, pv_chr_cover_handle);
+    hub_log_str("pv_gatt ", t);
+}
+
+static int pv_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    char t[64];
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            pv_conn_handle = event->connect.conn_handle;
+            pv_adv_running = false;
+            hub_log_str("pv_emu ", "connected");
+        } else {
+            snprintf(t, sizeof t, "connect failed status=%d", event->connect.status);
+            hub_log_str("pv_emu ", t);
+            pv_adv_running = false;
+            if (pv_emu_running) pv_adv_start();
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        snprintf(t, sizeof t, "disconnected reason=%d", event->disconnect.reason);
+        hub_log_str("pv_emu ", t);
+        pv_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        pv_adv_running = false;
+        if (pv_emu_running) pv_adv_start();
+        break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        pv_adv_running = false;
+        if (pv_emu_running) pv_adv_start();
+        break;
+    case BLE_GAP_EVENT_MTU:
+        snprintf(t, sizeof t, "mtu=%d", event->mtu.value);
+        hub_log_str("pv_emu ", t);
+        break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        snprintf(t, sizeof t, "subscribe attr=%u notify=%d", event->subscribe.attr_handle, event->subscribe.cur_notify);
+        hub_log_str("pv_emu ", t);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void pv_adv_start(void)
+{
+    if (!lux_synced || pv_adv_running || pv_conn_handle != BLE_HS_CONN_HANDLE_NONE) return;
+    if (pv_adv_retry_us && esp_timer_get_time() < pv_adv_retry_us) return;
+    static const ble_uuid16_t adv_uuid16 = BLE_UUID16_INIT(0xFDC1);
+    static const uint8_t mfg[] = { 0x19, 0x08, 0x00, 0x00, PV_TYP_ID, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA2 };
+    static const char name[] = "myPVcover";
+    struct ble_hs_adv_fields f = {0};
+    f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    f.uuids16 = &adv_uuid16;
+    f.num_uuids16 = 1;
+    f.uuids16_is_complete = 1;
+    f.mfg_data = mfg;
+    f.mfg_data_len = sizeof(mfg);
+    int rc = ble_gap_adv_set_fields(&f);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "pv adv fields rc=%d", rc);
+        hub_log_str("pv_emu ", "adv fields failed");
+        pv_adv_retry_us = esp_timer_get_time() + 2000000;
+        return;
+    }
+    struct ble_hs_adv_fields rsp = {0};
+    rsp.name = (const uint8_t *)name;
+    rsp.name_len = sizeof(name) - 1;
+    rsp.name_is_complete = 1;
+    rsp.uuids128 = &pv_uuid_cov_svc_128;
+    rsp.num_uuids128 = 1;
+    rsp.uuids128_is_complete = 1;
+    rc = ble_gap_adv_rsp_set_fields(&rsp);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "pv scan rsp fields rc=%d", rc);
+        hub_log_str("pv_emu ", "scan rsp failed");
+        pv_adv_retry_us = esp_timer_get_time() + 2000000;
+        return;
+    }
+    struct ble_gap_adv_params ap = {0};
+    ap.conn_mode = BLE_GAP_CONN_MODE_UND;
+    ap.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    rc = ble_gap_adv_start(lux_own_addr_type, NULL, BLE_HS_FOREVER, &ap, pv_gap_event, NULL);
+    if (rc == 0) {
+        pv_adv_running = true;
+        pv_adv_retry_us = 0;
+        hub_log_str("pv_emu ", "advertising myPVcover");
+    } else {
+        ESP_LOGW(TAG, "pv adv start failed rc=%d", rc);
+        char t[48];
+        snprintf(t, sizeof t, "adv start failed rc=%d", rc);
+        hub_log_str("pv_emu ", t);
+        pv_adv_retry_us = esp_timer_get_time() + 2000000;
+    }
+}
+
+static void pv_emu_start(void)
+{
+    memset(pv_home_key, 0, sizeof(pv_home_key));
+    pv_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    pv_adv_running = false;
+    pv_emu_running = true;
+    pv_adv_start();
+    hub_log_str("pv_emu ", "started (adopt myPVcover in the PowerView app)");
+}
+
+static void pv_emu_stop(void)
+{
+    pv_emu_running = false;
+    if (pv_adv_running) {
+        ble_gap_adv_stop();
+        pv_adv_running = false;
+    }
+    if (pv_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(pv_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        pv_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    }
+    hub_log_str("pv_emu ", "stopped");
+}
+
+// ---- PowerView blind control (BLE central) -----------------------------------
+static volatile bool pv_ctrl_busy;
+static volatile int pv_ctrl_req_cmd;   // 0 none, 1 set position, 2 stop
+static volatile int pv_ctrl_p1, pv_ctrl_p2;
+static volatile int pv_ctrl_next_cmd, pv_ctrl_next_p1, pv_ctrl_next_p2;
+static volatile int64_t pv_last_cmd_us;
+
+static void pv_ctrl_finish(void)
+{
+    if (pv_ctrl_next_cmd) {
+        pv_ctrl_req_cmd = pv_ctrl_next_cmd;
+        pv_ctrl_p1 = pv_ctrl_next_p1;
+        pv_ctrl_p2 = pv_ctrl_next_p2;
+        pv_ctrl_next_cmd = 0;
+        pv_ctrl_busy = true;
+    } else {
+        pv_ctrl_busy = false;
+    }
+}
+static volatile int pv_c_conn_status;
+static volatile uint16_t pv_c_conn = BLE_HS_CONN_HANDLE_NONE;
+static volatile uint16_t pv_c_chr_handle;
+static volatile bool pv_c_disc_done;
+static volatile int pv_c_disc_status;
+static uint8_t pv_ctrl_seq = 1;
+
+static bool pv_nvs_load_key(uint8_t out[16])
+{
+    nvs_handle_t h;
+    size_t l = 16;
+    bool ok = false;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "pvkey", out, &l) == ESP_OK && l == 16;
+        nvs_close(h);
+    }
+    return ok;
+}
+
+static int pv_ctrl_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event->type == BLE_GAP_EVENT_CONNECT) {
+        pv_c_conn_status = event->connect.status;
+        if (event->connect.status == 0) pv_c_conn = event->connect.conn_handle;
+    } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        pv_c_conn = BLE_HS_CONN_HANDLE_NONE;
+    }
+    return 0;
+}
+
+static int pv_ctrl_chr_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                          const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)conn_handle; (void)arg;
+    if (error->status == 0 && chr) {
+        if (ble_uuid_cmp(&chr->uuid.u, &pv_uuid_cov_chr.u) == 0 || pv_c_chr_handle == 0)
+            pv_c_chr_handle = chr->val_handle;
+    } else {
+        pv_c_disc_status = error->status;
+        pv_c_disc_done = true;
+    }
+    return 0;
+}
+
+static void pv_ctrl_task(void *a)
+{
+    while (!wifi_up) vTaskDelay(pdMS_TO_TICKS(500));
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        int cmd = pv_ctrl_req_cmd;
+        if (!cmd || !lux_synced) continue;
+        pv_ctrl_req_cmd = 0;
+        int p1 = pv_ctrl_p1, p2 = pv_ctrl_p2;
+        if (pv_emu_active || pv_emu_running) {
+            hub_log_str("pv_ctrl ", "error: stop pv_emu first");
+            pv_ctrl_finish();
+            continue;
+        }
+        uint8_t key[16];
+        if (!pv_nvs_load_key(key)) {
+            hub_log_str("pv_ctrl ", "error: no home key (run pv_emu first)");
+            pv_ctrl_finish();
+            continue;
+        }
+        lux_ctrl_active = true;
+        vTaskDelay(pdMS_TO_TICKS(80));
+        lux_shade_t sh;
+        bool got = false;
+        taskENTER_CRITICAL(&lux_mux);
+        if (lux_count > 0) { sh = lux_tbl[0]; got = true; }
+        taskEXIT_CRITICAL(&lux_mux);
+        if (!got) {
+            hub_log_str("pv_ctrl ", "error: no Luxaflex shade seen yet");
+            lux_ctrl_active = false; pv_ctrl_finish(); continue;
+        }
+        ble_addr_t peer = {0};
+        peer.type = sh.addr_type;
+        memcpy(peer.val, sh.addr, 6);
+        pv_c_conn_status = -1;
+        pv_c_conn = BLE_HS_CONN_HANDLE_NONE;
+        pv_c_chr_handle = 0;
+        pv_c_disc_done = false;
+        pv_c_disc_status = -1;
+        int rc = ble_gap_connect(lux_own_addr_type, &peer, 6000, NULL, pv_ctrl_gap_event, NULL);
+        if (rc != 0) {
+            char t[64]; snprintf(t, sizeof t, "connect start rc=%d", rc);
+            hub_log_str("pv_ctrl ", t);
+            lux_ctrl_active = false; pv_ctrl_finish(); continue;
+        }
+        for (int i = 0; i < 70 && pv_c_conn_status < 0; i++) vTaskDelay(pdMS_TO_TICKS(100));
+        if (pv_c_conn_status != 0 || pv_c_conn == BLE_HS_CONN_HANDLE_NONE) {
+            char t[64]; snprintf(t, sizeof t, "connect failed status=%d", pv_c_conn_status);
+            hub_log_str("pv_ctrl ", t);
+            lux_ctrl_active = false; pv_ctrl_finish(); continue;
+        }
+        vTaskDelay(pdMS_TO_TICKS(150));
+        rc = ble_gattc_disc_chrs_by_uuid(pv_c_conn, 1, 0xffff, &pv_uuid_cov_chr.u, pv_ctrl_chr_cb, NULL);
+        if (rc != 0) {
+            char t[64]; snprintf(t, sizeof t, "disc start rc=%d", rc);
+            hub_log_str("pv_ctrl ", t);
+        }
+        for (int i = 0; i < 40 && !pv_c_disc_done; i++) vTaskDelay(pdMS_TO_TICKS(100));
+        if (!pv_c_chr_handle) {
+            char t[64]; snprintf(t, sizeof t, "no cover characteristic (status=%d)", pv_c_disc_status);
+            hub_log_str("pv_ctrl ", t);
+            ble_gap_terminate(pv_c_conn, BLE_ERR_REM_USER_CONN_TERM);
+        } else {
+            uint8_t raw[32];
+            int n = 0;
+            if (cmd == 1) {
+                // p1/p2 are tenths of a percent; wire format is percent * 100
+                uint16_t w1 = (uint16_t)(p1 * 10), w2 = (uint16_t)(p2 * 10);
+                raw[n++] = 0xF7; raw[n++] = 0x01;           // SET_POSITION = 0x01F7 LE
+                raw[n++] = pv_ctrl_seq;
+                raw[n++] = 9;
+                raw[n++] = w1 & 0xff; raw[n++] = w1 >> 8;
+                raw[n++] = w2 & 0xff; raw[n++] = w2 >> 8;
+                raw[n++] = 0x00; raw[n++] = 0x80;           // pos3 KEEP_POSITION
+                raw[n++] = 0x00; raw[n++] = 0x80;           // tilt KEEP_POSITION
+                raw[n++] = 0x00;                            // velocity
+            } else {
+                raw[n++] = 0xF7; raw[n++] = 0xB8;           // STOP = 0xB8F7 LE
+                raw[n++] = pv_ctrl_seq;
+                raw[n++] = 0;
+            }
+            pv_ctrl_seq = (pv_ctrl_seq % 0xFF) + 1;
+            uint8_t enc[32];
+            pv_aes_ctr(key, raw, enc, n);
+            rc = ble_gattc_write_no_rsp_flat(pv_c_conn, pv_c_chr_handle, enc, n);
+            if (rc == 0) pv_last_cmd_us = esp_timer_get_time();
+            char t[80];
+            snprintf(t, sizeof t, "%s p1=%d.%d p2=%d.%d write rc=%d", cmd == 1 ? "set" : "stop",
+                     p1 / 10, p1 % 10, p2 / 10, p2 % 10, rc);
+            hub_log_str("pv_ctrl ", t);
+            vTaskDelay(pdMS_TO_TICKS(400));
+            if (pv_c_conn != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(pv_c_conn, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        lux_ctrl_active = false;
+        pv_ctrl_finish();
+    }
+}
+
+static void lux_scan_task(void *a)
+{
+    while (!wifi_up) vTaskDelay(pdMS_TO_TICKS(1000));
+    if (nimble_port_init() == ESP_OK) {
+        ble_hs_cfg.reset_cb = lux_on_reset;
+        ble_hs_cfg.sync_cb = lux_on_sync;
+        pv_gatt_init();
+        ble_store_config_init();
+        nimble_port_freertos_init(lux_host_task);
+    } else {
+        ESP_LOGE(TAG, "lux nimble init failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (!lux_synced) continue;
+        if (lux_ctrl_active) {
+            if (lux_scan_active) {
+                ble_gap_disc_cancel();
+                lux_scan_active = false;
+            }
+            continue;
+        }
+        if (pv_emu_active) {
+            if (lux_scan_active) {
+                ble_gap_disc_cancel();
+                lux_scan_active = false;
+            }
+            if (!pv_emu_running) pv_emu_start();
+            else if (!pv_adv_running && pv_conn_handle == BLE_HS_CONN_HANDLE_NONE) pv_adv_start();
+            /* retry gate lives inside pv_adv_start (2 s) */
+            if (pv_emu_start_us && esp_timer_get_time() - pv_emu_start_us > PV_EMU_TIMEOUT_US) {
+                pv_emu_active = false;
+                hub_log_str("pv_emu ", "timeout");
+            }
+            continue;
+        }
+        if (pv_emu_running) pv_emu_stop();
+        if (lux_scan_pause) {
+            if (lux_scan_active) {
+                ble_gap_disc_cancel();
+                lux_scan_active = false;
+            }
+        } else if (!lux_scan_active) {
+            lux_start_scan();
+        }
+    }
+}
+
+static httpd_handle_t pv_httpd;
+
+static esp_err_t pv_http_set(httpd_req_t *req)
+{
+    char q[160] = "", v[24] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing query");
+        return ESP_OK;
+    }
+    double top = -1, bottom = -1;
+    if (httpd_query_key_value(q, "top", v, sizeof v) == ESP_OK) top = atof(v);
+    if (httpd_query_key_value(q, "bottom", v, sizeof v) == ESP_OK) bottom = atof(v);
+    if (top < 0 || top > 100 || bottom < 0 || bottom > 100) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "top/bottom 0-100");
+        return ESP_OK;
+    }
+    int p1 = (int)(top * 10 + 0.5), p2 = (int)(bottom * 10 + 0.5);
+    if (pv_ctrl_busy) {
+        pv_ctrl_next_cmd = 1;
+        pv_ctrl_next_p1 = p1;
+        pv_ctrl_next_p2 = p2;
+        httpd_resp_sendstr(req, "queued");
+        return ESP_OK;
+    }
+    pv_ctrl_p1 = p1;
+    pv_ctrl_p2 = p2;
+    pv_ctrl_req_cmd = 1;
+    pv_ctrl_busy = true;
+    httpd_resp_sendstr(req, "ok");
+    return ESP_OK;
+}
+
+static esp_err_t pv_http_stop(httpd_req_t *req)
+{
+    if (pv_ctrl_busy) {
+        pv_ctrl_next_cmd = 2;
+        httpd_resp_sendstr(req, "queued");
+        return ESP_OK;
+    }
+    pv_ctrl_req_cmd = 2;
+    pv_ctrl_busy = true;
+    httpd_resp_sendstr(req, "ok");
+    return ESP_OK;
+}
+
+static esp_err_t pv_http_emu(httpd_req_t *req)
+{
+    char q[120] = "", v[16] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK ||
+        httpd_query_key_value(q, "state", v, sizeof v) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "state=on|off");
+        return ESP_OK;
+    }
+    if (!strcmp(v, "on")) {
+        pv_emu_active = true;
+        pv_emu_start_us = esp_timer_get_time();
+    } else if (!strcmp(v, "off")) {
+        pv_emu_active = false;
+    } else {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "state=on|off");
+        return ESP_OK;
+    }
+    httpd_resp_sendstr(req, "ok");
+    return ESP_OK;
+}
+
+static void pv_http_start(void)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = 8080;
+    cfg.lru_purge_enable = true;
+    if (httpd_start(&pv_httpd, &cfg) != ESP_OK) {
+        ESP_LOGW(TAG, "httpd start failed");
+        return;
+    }
+    static const httpd_uri_t u_set = { .uri = "/pv/set", .method = HTTP_GET, .handler = pv_http_set };
+    static const httpd_uri_t u_stop = { .uri = "/pv/stop", .method = HTTP_GET, .handler = pv_http_stop };
+    static const httpd_uri_t u_emu = { .uri = "/pv/emu", .method = HTTP_GET, .handler = pv_http_emu };
+    httpd_register_uri_handler(pv_httpd, &u_set);
+    httpd_register_uri_handler(pv_httpd, &u_stop);
+    httpd_register_uri_handler(pv_httpd, &u_emu);
+}
+
+static void lux_task(void *a)
+{
+    while (!wifi_up) vTaskDelay(pdMS_TO_TICKS(1000));
+    uint32_t posted_gen = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        taskENTER_CRITICAL(&lux_mux);
+        uint32_t gen = lux_gen;
+        int count = lux_count;
+        lux_shade_t snap[LUX_MAX];
+        memcpy(snap, lux_tbl, sizeof(lux_shade_t) * count);
+        taskEXIT_CRITICAL(&lux_mux);
+        if (!wifi_up || gen == posted_gen || count == 0) continue;
+        char *json = malloc(2048);
+        if (!json) continue;
+        int k = snprintf(json, 2048, "{\"luxaflex\":[");
+        for (int i = 0; i < count; i++) {
+            k += snprintf(json + k, 2048 - k,
+                          "%s{\"name\":\"%s\",\"addr\":\"%02x%02x%02x%02x%02x%02x\","
+                          "\"home\":%u,\"type\":%u,\"pos1\":%u.%u,\"pos2\":%u.%u,"
+                          "\"pos3\":%u,\"tilt\":%u,\"bat\":%u,\"flags\":%u,\"rssi\":%d}",
+                          i ? "," : "", snap[i].name,
+                          snap[i].addr[0], snap[i].addr[1], snap[i].addr[2],
+                          snap[i].addr[3], snap[i].addr[4], snap[i].addr[5],
+                          snap[i].home_id, snap[i].type_id,
+                          snap[i].pos1 / 10, snap[i].pos1 % 10,
+                          snap[i].pos2 / 10, snap[i].pos2 % 10,
+                          snap[i].pos3, snap[i].tilt, snap[i].battery, snap[i].flags, snap[i].rssi);
+        }
+        int cmd_age = pv_last_cmd_us ? (int)((esp_timer_get_time() - pv_last_cmd_us) / 1000) : -1;
+        snprintf(json + k, 2048 - k, "],\"cmd_age_ms\":%d}", cmd_age);
+        if (ha_http_post("luxaflex", json)) posted_gen = gen;
+        free(json);
     }
 }
 #endif
@@ -1515,6 +2447,56 @@ static void handle_cmd(char *b)
         if (!strncmp(b, expected, strlen(expected))) {
             xTaskCreate(ota_task, "ota", 8192, strdup(b + 4), 5, NULL);
         }
+#ifdef HA_ENABLED
+    } else if (!strncmp(b, "pv_emu", 6)) {
+        const char *a = b + 6;
+        while (*a == ' ') a++;
+        if (!strcmp(a, "on") || !strcmp(a, "start")) {
+            pv_emu_active = true;
+            pv_emu_start_us = esp_timer_get_time();
+            hub_log_str("pv_emu ", "enable requested (adopt myPVcover in PowerView app)");
+        } else if (!strcmp(a, "off") || !strcmp(a, "stop")) {
+            pv_emu_active = false;
+            hub_log_str("pv_emu ", "disable requested (delete myPVcover from app)");
+        } else if (!strcmp(a, "status") || !*a) {
+            char t[64];
+            snprintf(t, sizeof t, "active=%d running=%d", pv_emu_active, pv_emu_running);
+            hub_log_str("pv_emu ", t);
+        } else {
+            hub_log_str("cmd-err ", "pv_emu on|off|status");
+        }
+    } else if (!strncmp(b, "pv_set ", 7)) {
+        double v1 = -1, v2 = -1;
+        if (sscanf(b + 7, "%lf %lf", &v1, &v2) == 2 && v1 >= 0 && v1 <= 100 && v2 >= 0 && v2 <= 100) {
+            int p1 = (int)(v1 * 10 + 0.5), p2 = (int)(v2 * 10 + 0.5);
+            if (pv_ctrl_busy) {
+                pv_ctrl_next_cmd = 1; pv_ctrl_next_p1 = p1; pv_ctrl_next_p2 = p2;
+                hub_log_str("pv_ctrl ", "queued next");
+            } else {
+                pv_ctrl_p1 = p1; pv_ctrl_p2 = p2;
+                pv_ctrl_req_cmd = 1; pv_ctrl_busy = true;
+                hub_log_str("pv_ctrl ", "queued set");
+            }
+        } else hub_log_str("cmd-err ", "pv_set <pos1 0-100> <pos2 0-100>");
+    } else if (!strcmp(b, "pv_stop")) {
+        if (pv_ctrl_busy) {
+            pv_ctrl_next_cmd = 2; hub_log_str("pv_ctrl ", "queued stop");
+        } else { pv_ctrl_req_cmd = 2; pv_ctrl_busy = true; hub_log_str("pv_ctrl ", "queued stop"); }
+    } else if (!strcmp(b, "getpvkey")) {
+        uint8_t k[16]; size_t l = sizeof(k); nvs_handle_t h;
+        if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+            if (nvs_get_blob(h, "pvkey", k, &l) == ESP_OK && l == 16) {
+                char hex[33];
+                for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", k[i]);
+                hub_log_str("pvkey ", hex);
+            } else {
+                hub_log_str("pvkey ", "none");
+            }
+            nvs_close(h);
+        } else {
+            hub_log_str("pvkey ", "none");
+        }
+#endif
     } else if (!strncmp(b, "link ", 5)) {
         int want = !strcmp(b + 5, "uart") ? 1 : !strcmp(b + 5, "wifi") ? 0 : -1;
         if (want < 0) {
@@ -1740,9 +2722,14 @@ void app_main(void)
     }
     xTaskCreate(send_task, "send", 8192, NULL, 6, NULL);
 #ifdef HA_ENABLED
+    ha_http_lock = xSemaphoreCreateMutex();
     ha_q = xQueueCreate(16, sizeof(ha_ev_t));
     ha_rawq = xQueueCreate(16, sizeof(ha_raw_t));
     xTaskCreate(ha_task, "ha_push", 8192, NULL, 4, NULL);
+    xTaskCreate(lux_scan_task, "lux_scan", 4096, NULL, 3, NULL);
+    xTaskCreate(lux_task, "lux_ble", 8192, NULL, 3, NULL);
+    xTaskCreate(pv_ctrl_task, "pv_ctrl", 6144, NULL, 4, NULL);
+    pv_http_start();
 #endif
     xTaskCreate(ctrl_task, "ctrl", 6144, NULL, 4, NULL);
     xTaskCreate(wd_task, "wd", 4096, NULL, 3, NULL);
